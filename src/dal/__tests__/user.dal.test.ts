@@ -5,6 +5,8 @@ import { ConflictError, NotFoundError } from "../errors";
 import { ValidationError } from "../errors";
 import { mockUser, mockUserMinimal, mockAddress } from "@/test/fixtures/users";
 import { db } from "@/db/db";
+import { pushSubscriptions } from "@/db/schemas/notifications.schema";
+import { PgDialect } from "drizzle-orm/pg-core";
 
 // Mock dependencies
 vi.mock("@/db/db", () => ({
@@ -546,6 +548,29 @@ describe("UserDAL", () => {
       );
     });
 
+    // P-E14-2: `name` is recomposed only when first or last is written. The
+    // SQL itself is exercised against a real DB in
+    // user-display-name.integration.test.ts.
+    it("writes name only alongside a first or last name", async () => {
+      const mockSet = vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          returning: vi.fn().mockResolvedValue([{ ...mockUser }]),
+        }),
+      });
+      vi.mocked(db.update).mockReturnValue({ set: mockSet } as any);
+      vi.mocked(db.query.user.findFirst).mockResolvedValue({
+        ...mockUser,
+        addresses: [],
+        preferences: {},
+      } as any);
+
+      await userDAL.updateUser("user-123", { lastName: "Name" });
+      expect(mockSet.mock.calls[0][0]).toHaveProperty("name");
+
+      await userDAL.updateUser("user-123", { bio: "Hello" });
+      expect(mockSet.mock.calls[1][0]).not.toHaveProperty("name");
+    });
+
     it("should throw NotFoundError when user does not exist", async () => {
       const mockReturning = vi.fn().mockResolvedValue([]);
       const mockWhere = vi.fn().mockReturnValue({
@@ -557,6 +582,53 @@ describe("UserDAL", () => {
       await expect(
         userDAL.updateUser("non-existent", { firstName: "X" }),
       ).rejects.toThrow(NotFoundError);
+    });
+  });
+
+  /** DB-01: the admin hard delete refuses users this returns true for. */
+  describe("hasFinancialHistory", () => {
+    const stubSelect = (...results: unknown[][]) => {
+      const wheres: ReturnType<typeof vi.fn>[] = [];
+      for (const rows of results) {
+        const where = vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue(rows),
+        });
+        wheres.push(where);
+        vi.mocked(db.select).mockReturnValueOnce({
+          from: vi.fn().mockReturnValue({ where }),
+        } as any);
+      }
+      return wheres;
+    };
+
+    it("is true for a payer or payee, without checking rental requests", async () => {
+      const [where] = stubSelect([{ id: "payment-1" }]);
+
+      await expect(userDAL.hasFinancialHistory("user-1")).resolves.toBe(true);
+
+      const { sql, params } = new PgDialect().sqlToQuery(
+        where.mock.calls[0][0],
+      );
+      expect(sql).toContain('"payments"."payer_id" = $1');
+      expect(sql).toContain('"payments"."payee_id" = $2');
+      expect(params).toEqual(["user-1", "user-1"]);
+      expect(db.select).toHaveBeenCalledTimes(1);
+    });
+
+    it("is true for a renter or owner on any rental request", async () => {
+      const [, where] = stubSelect([], [{ id: "request-1" }]);
+
+      await expect(userDAL.hasFinancialHistory("user-1")).resolves.toBe(true);
+
+      const { sql } = new PgDialect().sqlToQuery(where.mock.calls[0][0]);
+      expect(sql).toContain('"rental_requests"."renter_id" = $1');
+      expect(sql).toContain('"rental_requests"."owner_id" = $2');
+    });
+
+    it("is false with neither", async () => {
+      stubSelect([], []);
+
+      await expect(userDAL.hasFinancialHistory("user-1")).resolves.toBe(false);
     });
   });
 
@@ -1417,6 +1489,40 @@ describe("UserDAL", () => {
     });
   });
 
+  describe("isActiveAccount", () => {
+    const withRow = (rows: unknown[]) => {
+      const mockWhere = vi.fn().mockReturnValue({
+        limit: vi.fn().mockResolvedValue(rows),
+      });
+      vi.mocked(db.select).mockReturnValue({
+        from: vi.fn().mockReturnValue({ where: mockWhere }),
+      } as any);
+    };
+
+    it("is true for an active account that has not self-deleted", async () => {
+      withRow([{ status: "active", anonymizedAt: null }]);
+
+      expect(await userDAL.isActiveAccount("user-1")).toBe(true);
+    });
+
+    it.each([
+      ["self-deleted", { status: "inactive", anonymizedAt: new Date() }],
+      ["suspended", { status: "suspended", anonymizedAt: null }],
+      // Belt and braces: anonymizedAt alone is enough to refuse.
+      ["anonymized but active", { status: "active", anonymizedAt: new Date() }],
+    ])("is false for a %s account", async (_label, row) => {
+      withRow([row]);
+
+      expect(await userDAL.isActiveAccount("user-1")).toBe(false);
+    });
+
+    it("is false for a missing user", async () => {
+      withRow([]);
+
+      expect(await userDAL.isActiveAccount("user-missing")).toBe(false);
+    });
+  });
+
   describe("getStripeCustomerId", () => {
     it("returns the stripeCustomerId when found", async () => {
       const mockWhere = vi.fn().mockReturnValue({
@@ -1452,6 +1558,127 @@ describe("UserDAL", () => {
       const result = await userDAL.getStripeCustomerId("user-1");
 
       expect(result).toBeNull();
+    });
+  });
+
+  /** SEC-01: a suspension must end the sessions, not just flip a column. */
+  describe("adminUpdateUser session revocation", () => {
+    const whereDelete = vi.fn();
+
+    beforeEach(() => {
+      vi.mocked(db.update).mockReturnValue({
+        set: vi.fn().mockReturnValue({
+          where: vi.fn().mockResolvedValue(undefined),
+        }),
+      } as any);
+      whereDelete.mockResolvedValue(undefined);
+      vi.mocked(db.delete).mockReturnValue({ where: whereDelete } as any);
+      vi.spyOn(userDAL, "getUserById").mockResolvedValue(mockUser as any);
+    });
+
+    it.each(["suspended", "inactive"] as const)(
+      "deletes the user's sessions when status becomes %s",
+      async (status) => {
+        await userDAL.adminUpdateUser("user-123", { status });
+
+        expect(db.delete).toHaveBeenCalledTimes(1);
+        expect(whereDelete).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("leaves sessions alone when the account is reactivated", async () => {
+      await userDAL.adminUpdateUser("user-123", { status: "active" });
+
+      expect(db.delete).not.toHaveBeenCalled();
+    });
+
+    it("leaves sessions alone for a userType-only change", async () => {
+      await userDAL.adminUpdateUser("user-123", { userType: "admin" });
+
+      expect(db.delete).not.toHaveBeenCalled();
+    });
+
+    // UAT E2E-015: a device whose session was deleted here is signed out by
+    // its next 401, which can't unsubscribe it (no cookie), so the push
+    // subscriptions go with the sessions.
+    it.each(["suspended", "inactive"] as const)(
+      "deactivates the user's push subscriptions when status becomes %s",
+      async (status) => {
+        const where = vi.fn().mockResolvedValue(undefined);
+        const set = vi.fn().mockReturnValue({ where });
+        vi.mocked(db.update).mockReturnValue({ set } as any);
+
+        await userDAL.adminUpdateUser("user-123", { status });
+
+        const pushUpdate = vi
+          .mocked(db.update)
+          .mock.calls.findIndex(([table]) => table === pushSubscriptions);
+        expect(pushUpdate).toBeGreaterThanOrEqual(0);
+        expect(set.mock.calls[pushUpdate][0]).toEqual(
+          expect.objectContaining({ isActive: false }),
+        );
+        const { params } = new PgDialect().sqlToQuery(
+          where.mock.calls[pushUpdate][0],
+        );
+        expect(params).toContain("user-123");
+      },
+    );
+
+    it("leaves push subscriptions alone when the account is reactivated", async () => {
+      await userDAL.adminUpdateUser("user-123", { status: "active" });
+
+      expect(db.update).not.toHaveBeenCalledWith(pushSubscriptions);
+    });
+  });
+
+  /** SEC-01: onboarding must not be a way back from suspension. */
+  describe("completeOnboarding", () => {
+    const profile = {
+      firstName: "Jane",
+      lastName: "Doe",
+      phone: "5551234567",
+      bio: "",
+      profileImageUrl: "",
+    };
+
+    const updateReturning = (rows: unknown[]) => {
+      const where = vi.fn().mockReturnValue({
+        returning: vi.fn().mockResolvedValue(rows),
+      });
+      const set = vi.fn().mockReturnValue({ where });
+      vi.mocked(db.update).mockReturnValue({ set } as any);
+      return { set, where };
+    };
+
+    beforeEach(() => {
+      vi.spyOn(userDAL, "getUserById").mockResolvedValue(mockUser as any);
+    });
+
+    it("activates an incomplete_profile account and writes the profile", async () => {
+      const { set, where } = updateReturning([{ id: "user-123" }]);
+
+      await userDAL.completeOnboarding("user-123", profile);
+
+      expect(set).toHaveBeenCalledWith(
+        expect.objectContaining({ ...profile, status: "active" }),
+      );
+      // The compare-and-set itself: rendered to SQL, the WHERE must pin the
+      // current status, or any account could re-onboard its way to active.
+      const { sql, params } = new PgDialect().sqlToQuery(
+        where.mock.calls[0][0],
+      );
+      expect(sql).toMatch(/"status" = \$\d/);
+      expect(params).toEqual(["user-123", "incomplete_profile"]);
+    });
+
+    // The status predicate lives in the WHERE, so an account in any other
+    // status (active, suspended, inactive) matches no row.
+    it("throws ConflictError when no incomplete_profile row matched", async () => {
+      updateReturning([]);
+
+      await expect(
+        userDAL.completeOnboarding("user-123", profile),
+      ).rejects.toThrow(ConflictError);
     });
   });
 });

@@ -13,6 +13,32 @@ import {
   findServiceBookingsByRequesterCached,
   findServiceBookingsByProviderCached,
 } from "./cached-fetchers";
+import { startOfMarketToday } from "@/features/rentals/lib/availability";
+
+type MaybePromise<T> = T | Promise<T>;
+
+/**
+ * Sources `getUpcomingSchedule` would otherwise fetch itself. A caller that
+ * already holds them (the dashboard summary route, which shares them with
+ * pulse and the activity feed) passes them in, as values or in-flight
+ * promises, so each is queried once per request. `cache()` can't dedupe
+ * outside an RSC render, so a route handler must share them explicitly.
+ */
+export interface UpcomingScheduleSources {
+  borrowed: MaybePromise<Awaited<ReturnType<typeof getBorrowedListingsCached>>>;
+  lendingApproved: MaybePromise<
+    Awaited<ReturnType<typeof getLendingRequestsByStatusCached>>
+  >;
+  lendingActive: MaybePromise<
+    Awaited<ReturnType<typeof getLendingRequestsByStatusCached>>
+  >;
+  asClient: MaybePromise<
+    Awaited<ReturnType<typeof findServiceBookingsByRequesterCached>>
+  >;
+  asProvider: MaybePromise<
+    Awaited<ReturnType<typeof findServiceBookingsByProviderCached>>
+  >;
+}
 
 /**
  * Natural-language rental line for the current user role and delivery mode.
@@ -44,18 +70,22 @@ function buildRentalLabel(
 }
 
 /**
- * Full name from service booking counterparty; role word if both missing.
+ * Full name from service booking counterparty; the counterparty's role word if
+ * both are missing. Takes the VIEWER's role and names the other side — the
+ * client's counterparty is the provider and vice versa — so a nameless
+ * counterparty reads "Service with provider" / "Service for client", matching
+ * the rental fallback below (TERMINOLOGY-GUIDELINES §3.2).
  */
 function formatServiceCounterpartyName(
   firstName: string | null,
   lastName: string | null,
-  roleFallback: "client" | "provider",
+  viewerRole: "client" | "provider",
 ): string {
   const parts = [firstName, lastName].filter(Boolean);
   if (parts.length > 0) {
     return parts.join(" ");
   }
-  return roleFallback;
+  return viewerRole === "client" ? "provider" : "client";
 }
 
 function normalizeRentalCounterpartyName(
@@ -72,23 +102,36 @@ function normalizeRentalCounterpartyName(
  * plus accepted service bookings (as client or provider).
  *
  * @param userId - Current user id
+ * @param prefetched - Sources the caller already fetched; omitted, they're fetched here
  * @returns ScheduleEntry[] sorted by date
  */
 export async function getUpcomingSchedule(
   userId: string,
+  prefetched?: UpcomingScheduleSources,
 ): Promise<ScheduleEntry[]> {
   const [borrowed, lendingApproved, lendingActive, asClient, asProvider] =
-    await Promise.all([
-      getBorrowedListingsCached(userId),
-      getLendingRequestsByStatusCached("approved", userId),
-      getLendingRequestsByStatusCached("active", userId),
-      findServiceBookingsByRequesterCached(userId),
-      findServiceBookingsByProviderCached(userId),
-    ]);
+    await Promise.all(
+      prefetched
+        ? [
+            prefetched.borrowed,
+            prefetched.lendingApproved,
+            prefetched.lendingActive,
+            prefetched.asClient,
+            prefetched.asProvider,
+          ]
+        : [
+            getBorrowedListingsCached(userId),
+            getLendingRequestsByStatusCached("approved", userId),
+            getLendingRequestsByStatusCached("active", userId),
+            findServiceBookingsByRequesterCached(userId),
+            findServiceBookingsByProviderCached(userId),
+          ],
+    );
 
-  // Use calendar-day bounds so dates at midnight (e.g. same-day returns) are included.
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  // Use calendar-day bounds so dates at midnight (e.g. same-day returns) are
+  // included. Today is the Central day, not the server's: from 7pm Central the
+  // UTC day had already turned and a return due today left the list (HOA-124).
+  const today = startOfMarketToday();
   const endWindow = new Date(today);
   endWindow.setDate(endWindow.getDate() + 7);
   endWindow.setHours(23, 59, 59, 999); // Inclusive of full last day

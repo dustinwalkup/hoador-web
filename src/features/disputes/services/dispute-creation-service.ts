@@ -22,8 +22,18 @@ import { LEGAL_DOCUMENT_IDS } from "@/constants/legal-documents";
 import { sendDisputeNotifications } from "@/features/disputes/notifications/dispute-notifications";
 import { sendOpsAlert } from "@/features/notifications/lib/ops-alerts";
 import { TimeWindowValidation } from "@/features/disputes/lib/time-window-validation";
+import { pickupInstant } from "@/features/rentals/lib/cancellation-eligibility";
+import {
+  DisputeAlreadyExistsError,
+  DisputeRateLimitedError,
+  DisputeWindowClosedError,
+} from "@/features/disputes/lib/dispute-errors";
 
 const FILING_WINDOW_HOURS = 24;
+
+/** Filing limits, mirrored from `disputeDAL.checkRateLimits` (3/month, 10/year). */
+export const DISPUTE_MONTHLY_LIMIT = 3;
+export const DISPUTE_YEARLY_LIMIT = 10;
 
 /** Parameters accepted by {@link DisputeCreationService.createDispute}. */
 export interface CreateDisputeParams {
@@ -47,7 +57,8 @@ export interface CreateDisputeResult {
  *
  * Rules (Phase 3 unified window):
  *  - If `returnConfirmedAt` is set: `now <= returnConfirmedAt + 24h`
- *  - If `returnConfirmedAt` is NOT set: `now >= startDate`
+ *  - If `returnConfirmedAt` is NOT set: `now >= pickupInstant(startDate)`, the
+ *    start of the pickup day in Central, as `validateFilingWindowUnified` reads it
  *
  * @returns `{ valid: true }` or `{ valid: false, message: string }`
  */
@@ -70,7 +81,7 @@ export function validateFilingWindow(
     return { valid: true };
   }
 
-  if (now < startDate) {
+  if (now < pickupInstant(startDate)) {
     return {
       valid: false,
       message: "Disputes cannot be filed before the rental start date",
@@ -139,7 +150,7 @@ export class DisputeCreationService {
       const actualRental = await rentalDAL.getRentalByRequestId(rental.id);
       if (!actualRental) {
         throw new ValidationError(
-          "Cannot create dispute for a rental request that has not been approved",
+          "Cannot create dispute for a rental request that has not been accepted",
         );
       }
       actualRentalId = actualRental.id;
@@ -154,11 +165,14 @@ export class DisputeCreationService {
     }
     const createdByRole: DisputeRole = isRenter ? "renter" : "owner";
 
+    // Carries the id so the client can route to the dispute that already
+    // exists (Req 19.1.3) instead of only being told that one does (P-E13-3).
     const existingDispute =
       await disputeDAL.getActiveByRentalId(actualRentalId);
     if (existingDispute) {
-      throw new ConflictError(
+      throw new DisputeAlreadyExistsError(
         "An active dispute already exists for this rental",
+        { disputeId: existingDispute.id, resolved: false },
       );
     }
 
@@ -167,23 +181,34 @@ export class DisputeCreationService {
       priorDispute &&
       (priorDispute.status === "resolved" || priorDispute.status === "closed")
     ) {
-      throw new ConflictError(
+      throw new DisputeAlreadyExistsError(
         "A dispute for this rental has already been resolved",
+        { disputeId: priorDispute.id, resolved: true },
       );
     }
 
     const filingCheck =
       await disputeDAL.validateFilingWindowUnified(actualRentalId);
     if (!filingCheck.valid) {
-      throw new ValidationError(
+      throw new DisputeWindowClosedError(
         filingCheck.message ?? "Filing window has expired",
+        {
+          deadline: filingCheck.deadline?.toISOString() ?? null,
+          reason: filingCheck.deadline ? "closed" : "not_open_yet",
+        },
       );
     }
 
     const rateLimits = await disputeDAL.checkRateLimits(userId);
     if (!rateLimits.withinLimits) {
-      throw new ValidationError(
-        `Rate limit exceeded (${rateLimits.monthlyCount}/3 monthly, ${rateLimits.yearlyCount}/10 yearly)`,
+      throw new DisputeRateLimitedError(
+        `Rate limit exceeded (${rateLimits.monthlyCount}/${DISPUTE_MONTHLY_LIMIT} monthly, ${rateLimits.yearlyCount}/${DISPUTE_YEARLY_LIMIT} yearly)`,
+        {
+          monthlyCount: rateLimits.monthlyCount,
+          monthlyLimit: DISPUTE_MONTHLY_LIMIT,
+          yearlyCount: rateLimits.yearlyCount,
+          yearlyLimit: DISPUTE_YEARLY_LIMIT,
+        },
       );
     }
 
@@ -253,7 +278,7 @@ export class DisputeCreationService {
   ): void {
     if (reasonCode === "requester_no_show" && createdByRole !== "provider") {
       throw new ValidationError(
-        'Reason "Requester no-show" can only be selected when filing as the provider',
+        'Reason "Client no-show" can only be selected when filing as the provider',
         "reasonCode",
       );
     }
@@ -284,7 +309,7 @@ export class DisputeCreationService {
 
     if (detail.status !== "accepted" && detail.status !== "completed") {
       throw new ValidationError(
-        "Disputes can only be filed for accepted or completed service bookings",
+        "Disputes can only be filed for confirmed or completed bookings",
         "status",
       );
     }
@@ -293,7 +318,7 @@ export class DisputeCreationService {
     const isProvider = detail.providerId === userId;
     if (!isRequester && !isProvider) {
       throw new ForbiddenError(
-        "You can only create disputes for your own service bookings",
+        "You can only create disputes for your own bookings",
       );
     }
 
@@ -308,7 +333,7 @@ export class DisputeCreationService {
       (reasonCode === "provider_no_show" || reasonCode === "requester_no_show")
     ) {
       throw new ValidationError(
-        `Cannot file "${reasonCode}" on a completed service booking`,
+        `Cannot file "${reasonCode === "provider_no_show" ? "Provider no-show" : "Client no-show"}" on a completed booking`,
         "reasonCode",
       );
     }
@@ -316,8 +341,9 @@ export class DisputeCreationService {
     const existing =
       await disputeDAL.getActiveByServiceBookingId(serviceBookingId);
     if (existing) {
-      throw new ConflictError(
-        "An active dispute already exists for this service booking",
+      throw new DisputeAlreadyExistsError(
+        "An active dispute already exists for this booking",
+        { disputeId: existing.id, resolved: false },
       );
     }
 
@@ -328,8 +354,9 @@ export class DisputeCreationService {
       (priorServiceDispute.status === "resolved" ||
         priorServiceDispute.status === "closed")
     ) {
-      throw new ConflictError(
-        "A dispute for this service booking has already been resolved",
+      throw new DisputeAlreadyExistsError(
+        "A dispute for this booking has already been resolved",
+        { disputeId: priorServiceDispute.id, resolved: true },
       );
     }
 
@@ -357,17 +384,26 @@ export class DisputeCreationService {
         });
         // Allow the filing to proceed — ops will review the incomplete booking
       } else {
-        throw new ValidationError(
+        throw new DisputeWindowClosedError(
           window.message ?? "Filing window has expired",
-          "status",
+          {
+            deadline: window.deadline?.toISOString() ?? null,
+            reason: window.deadline ? "closed" : "not_open_yet",
+          },
         );
       }
     }
 
     const rateLimits = await disputeDAL.checkRateLimits(userId);
     if (!rateLimits.withinLimits) {
-      throw new ValidationError(
-        `Rate limit exceeded (${rateLimits.monthlyCount}/3 monthly, ${rateLimits.yearlyCount}/10 yearly)`,
+      throw new DisputeRateLimitedError(
+        `Rate limit exceeded (${rateLimits.monthlyCount}/${DISPUTE_MONTHLY_LIMIT} monthly, ${rateLimits.yearlyCount}/${DISPUTE_YEARLY_LIMIT} yearly)`,
+        {
+          monthlyCount: rateLimits.monthlyCount,
+          monthlyLimit: DISPUTE_MONTHLY_LIMIT,
+          yearlyCount: rateLimits.yearlyCount,
+          yearlyLimit: DISPUTE_YEARLY_LIMIT,
+        },
       );
     }
 
@@ -406,9 +442,7 @@ export class DisputeCreationService {
       });
     } catch (err) {
       if (err instanceof ConflictError) {
-        throw new ConflictError(
-          "A dispute for this service booking already exists",
-        );
+        throw new ConflictError("A dispute for this booking already exists");
       }
       throw err;
     }

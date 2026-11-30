@@ -4,6 +4,8 @@ import {
   and,
   sql,
   lte,
+  gte,
+  lt,
   isNull,
   inArray,
   or,
@@ -16,9 +18,12 @@ import type { InferSelectModel } from "drizzle-orm";
 import { rentalPaymentLifecycle } from "@/db/schemas/rental-payment-lifecycle.schema";
 import { rentals, rentalRequests } from "@/db/schemas/rentals.schema";
 import { disputes } from "@/db/schemas/disputes.schema";
+import { payments } from "@/db/schemas/payments.schema";
 import { user } from "@/db/schemas/user.schema";
 import { listings } from "@/db/schemas/listings.schema";
 import { auditLogs } from "@/db/schemas/audit-logs.schema";
+import { DEPOSIT_HOLD_LEAD_HOURS } from "@/constants/payments";
+import { startOfMarketToday } from "@/features/rentals/lib/availability";
 import { BaseDAL } from "./base";
 import type { PaginatedResult } from "./types";
 
@@ -265,14 +270,50 @@ export class PaymentLifecycleDAL extends BaseDAL {
     }
   }
 
-  /** Update deposit hold status. */
+  /**
+   * Atomically claim a rental for deposit-hold placement (CONC-10). Only
+   * `scheduled` and `failed` rows are claimable, the states the cron and the
+   * renter's retry place from. Overlapping cron runs, two concurrent retries
+   * and a cancel all contend for one row, and exactly one wins.
+   */
+  async claimForDepositHold(rentalId: string): Promise<boolean> {
+    try {
+      const result = await this.db
+        .update(rentalPaymentLifecycle)
+        .set({ depositHoldStatus: "placing", updatedAt: new Date() })
+        .where(
+          and(
+            eq(rentalPaymentLifecycle.rentalId, rentalId),
+            inArray(rentalPaymentLifecycle.depositHoldStatus, [
+              "scheduled",
+              "failed",
+            ]),
+          ),
+        )
+        .returning({ rentalId: rentalPaymentLifecycle.rentalId });
+      return result.length > 0;
+    } catch (error) {
+      this.handleError(error, "PaymentLifecycleDAL.claimForDepositHold");
+    }
+  }
+
+  /**
+   * Update deposit hold status. With `fromStatus`, the write only lands while
+   * the row is still in one of those states (a compare-and-swap); the result
+   * says whether it did. Without it the write is unconditional.
+   */
   async updateDepositHoldStatus(
     rentalId: string,
     status: DepositHoldStatus,
-    extra?: { depositHoldPlacedAt?: Date; depositReleasedAt?: Date },
-  ): Promise<void> {
+    extra?: {
+      depositHoldPlacedAt?: Date;
+      depositReleasedAt?: Date;
+      fromStatus?: DepositHoldStatus | DepositHoldStatus[];
+    },
+  ): Promise<boolean> {
     try {
-      await this.db
+      const from = extra?.fromStatus;
+      const result = await this.db
         .update(rentalPaymentLifecycle)
         .set({
           depositHoldStatus: status,
@@ -284,9 +325,45 @@ export class PaymentLifecycleDAL extends BaseDAL {
           }),
           updatedAt: new Date(),
         })
-        .where(eq(rentalPaymentLifecycle.rentalId, rentalId));
+        .where(
+          from
+            ? and(
+                eq(rentalPaymentLifecycle.rentalId, rentalId),
+                inArray(
+                  rentalPaymentLifecycle.depositHoldStatus,
+                  Array.isArray(from) ? from : [from],
+                ),
+              )
+            : eq(rentalPaymentLifecycle.rentalId, rentalId),
+        )
+        .returning({ rentalId: rentalPaymentLifecycle.rentalId });
+      return result.length > 0;
     } catch (error) {
       this.handleError(error, "PaymentLifecycleDAL.updateDepositHoldStatus");
+    }
+  }
+
+  /**
+   * The deposit's live state, read fresh: lifecycle status plus the auth id on
+   * the rental. For a cancel whose earlier read went stale (CONC-10).
+   */
+  async getDepositHoldState(rentalId: string): Promise<{
+    depositHoldStatus: DepositHoldStatus;
+    securityDepositAuthId: string | null;
+  } | null> {
+    try {
+      const [row] = await this.db
+        .select({
+          depositHoldStatus: rentalPaymentLifecycle.depositHoldStatus,
+          securityDepositAuthId: rentals.securityDepositAuthId,
+        })
+        .from(rentalPaymentLifecycle)
+        .innerJoin(rentals, eq(rentals.id, rentalPaymentLifecycle.rentalId))
+        .where(eq(rentalPaymentLifecycle.rentalId, rentalId))
+        .limit(1);
+      return row ?? null;
+    } catch (error) {
+      this.handleError(error, "PaymentLifecycleDAL.getDepositHoldState");
     }
   }
 
@@ -353,7 +430,8 @@ export class PaymentLifecycleDAL extends BaseDAL {
 
   /**
    * Find rentals eligible for payout processing.
-   * Criteria: completed, returnConfirmedAt > 24hrs ago, payoutStatus = pending, no open disputes.
+   * Criteria: completed, returnConfirmedAt > 24hrs ago, payoutStatus = pending,
+   * transfer not frozen, no open disputes, rental charge not refunded.
    */
   async findEligibleForPayout(
     limit: number = 20,
@@ -392,7 +470,15 @@ export class PaymentLifecycleDAL extends BaseDAL {
             eq(rentalRequests.status, "completed"),
             lte(rentals.returnConfirmedAt, twentyFourHoursAgo),
             eq(rentalPaymentLifecycle.payoutStatus, "pending"),
+            // A frozen transfer belongs to a dispute until /resolve unfreezes
+            // it, even once the dispute row itself reads `resolved` (BIZ-05).
+            ne(rentalPaymentLifecycle.ownerTransferStatus, "frozen"),
             isNull(disputes.id),
+            // Never pay an owner out of a refunded charge: a Stripe
+            // `source_transaction` transfer is not reduced by the refund, so
+            // the platform would fund it (CONC-02). NOT EXISTS rather than a
+            // join so a rental with several payment rows is not duplicated.
+            sql`NOT EXISTS (SELECT 1 FROM ${payments} WHERE ${payments.rentalId} = ${rentals.id} AND ${payments.status} = ${"refunded"})`,
           ),
         )
         .orderBy(rentals.returnConfirmedAt)
@@ -406,13 +492,30 @@ export class PaymentLifecycleDAL extends BaseDAL {
 
   /**
    * Find rentals with scheduled deposits approaching pickup (within 48 hours).
+   * Only `scheduled` rows: a `failed` hold is re-attempted solely by the
+   * renter's retry (`retryDepositHold`), so the cron and the retry never place
+   * competing holds for the same rental.
+   *
+   * "Pickup" is the start of the booked day in Central (`pickupInstant`), the
+   * instant approval measures the same 48 hours to. Compared on the stored
+   * DAYS: a pickup day whose midnight is after `now` and no later than 48h
+   * from now is exactly a day after the market's today and no later than the
+   * market day 48h from now. The raw column read as an instant held a
+   * mobile-stored day (00:00, 7pm Central the evening before) five hours
+   * early, and dropped it from the window five hours early too (HOA-124).
    */
   async findScheduledDepositsNearPickup(
     limit: number = 20,
   ): Promise<DepositScheduleRental[]> {
     try {
       const now = new Date();
-      const fortyEightHoursFromNow = new Date(Date.now() + 48 * 60 * 60 * 1000);
+      // The first pickup day still ahead, and the first one past the window.
+      const firstDay = startOfMarketToday(now);
+      firstDay.setDate(firstDay.getDate() + 1);
+      const pastWindow = startOfMarketToday(
+        new Date(now.getTime() + DEPOSIT_HOLD_LEAD_HOURS * 60 * 60 * 1000),
+      );
+      pastWindow.setDate(pastWindow.getDate() + 1);
 
       const rows = await this.db
         .select({
@@ -433,12 +536,9 @@ export class PaymentLifecycleDAL extends BaseDAL {
         .innerJoin(user, eq(rentals.renterId, user.id))
         .where(
           and(
-            or(
-              eq(rentalPaymentLifecycle.depositHoldStatus, "scheduled"),
-              eq(rentalPaymentLifecycle.depositHoldStatus, "failed"),
-            ),
-            lte(rentals.startDate, fortyEightHoursFromNow),
-            sql`${rentals.startDate} > ${now}`,
+            eq(rentalPaymentLifecycle.depositHoldStatus, "scheduled"),
+            gte(rentals.startDate, firstDay),
+            lt(rentals.startDate, pastWindow),
           ),
         )
         .orderBy(rentals.startDate)
@@ -620,40 +720,6 @@ export class PaymentLifecycleDAL extends BaseDAL {
         .where(eq(rentalPaymentLifecycle.rentalId, rentalId));
     } catch (error) {
       this.handleError(error, "PaymentLifecycleDAL.markDepositCaptured");
-    }
-  }
-
-  /**
-   * Find failed deposits for a renter (for recovery when they update payment method).
-   * Only returns deposits where the rental hasn't started yet.
-   */
-  async findFailedDepositsForRenter(
-    renterId: string,
-  ): Promise<Array<{ rentalId: string; startDate: Date }>> {
-    try {
-      const now = new Date();
-
-      const rows = await this.db
-        .select({
-          rentalId: rentals.id,
-          startDate: rentals.startDate,
-        })
-        .from(rentalPaymentLifecycle)
-        .innerJoin(rentals, eq(rentalPaymentLifecycle.rentalId, rentals.id))
-        .where(
-          and(
-            eq(rentalPaymentLifecycle.depositHoldStatus, "failed"),
-            eq(rentals.renterId, renterId),
-            sql`${rentals.startDate} > ${now}`,
-          ),
-        );
-
-      return rows;
-    } catch (error) {
-      this.handleError(
-        error,
-        "PaymentLifecycleDAL.findFailedDepositsForRenter",
-      );
     }
   }
 

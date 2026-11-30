@@ -18,11 +18,12 @@ import { patchServiceProviderSchema } from "@/features/services/lib/service-api-
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
 
 /**
- * Symmetric per-community visibility (R5): a non-self viewer may see a
- * provider's profile only when they share at least one community where both
- * are visible. Returns the set of shared visible community IDs (used to scope
- * the listings in the response), or `null` for self (no filtering), or a 403
- * response when access is denied.
+ * Symmetric visibility (R5 + SETTINGS-004): a non-self viewer may see a
+ * person's profile only when neither has hidden the other's home community
+ * and they share at least one community where both are visible. Returns the
+ * set of shared visible community IDs (used to scope the listings in the
+ * response), or `null` for self (no filtering), or a 403 response when access
+ * is denied (the app's "You can't see this profile" state, 14.1.2).
  */
 async function resolveProviderProfileVisibility(
   viewerId: string,
@@ -32,14 +33,15 @@ async function resolveProviderProfileVisibility(
     return { sharedVisibleCommunityIds: null };
   }
 
-  const [viewerVisible, providerVisible] = await Promise.all([
+  const [viewerVisible, providerVisible, mutuallyVisible] = await Promise.all([
     communityDAL.getVisibleCommunityIds(viewerId),
     communityDAL.getVisibleCommunityIds(targetUserId),
+    communityDAL.areMutuallyVisible(viewerId, targetUserId),
   ]);
   const providerSet = new Set(providerVisible);
   const shared = new Set(viewerVisible.filter((c) => providerSet.has(c)));
 
-  if (shared.size === 0) {
+  if (!mutuallyVisible || shared.size === 0) {
     return NextResponse.json(
       { error: "You cannot view this profile" },
       { status: 403 },
@@ -51,7 +53,9 @@ async function resolveProviderProfileVisibility(
 
 /**
  * GET /api/services/providers/[userId]
- * Provider profile, active listings, and recent reviews received.
+ * Provider profile, home community, active listings, and recent reviews
+ * received. Any user id works, not only providers: the app's public profile
+ * reads it.
  */
 async function getHandler(
   _request: NextRequest,
@@ -92,6 +96,7 @@ async function getHandler(
       { data: allListings, error: lErr },
       { data: aggregate, error: aggErr },
       { data: paginatedReviews, error: revErr },
+      { data: primaryMembership, error: commErr },
     ] = await Promise.all([
       tryCatch(serviceListingDAL.findByProvider(targetUserId)),
       tryCatch(blindReviewDAL.getAggregate(targetUserId)),
@@ -101,10 +106,12 @@ async function getHandler(
           offset: 0,
         }),
       ),
+      tryCatch(communityDAL.getPrimaryMembershipForUser(targetUserId)),
     ]);
     if (lErr) return handleApiError(lErr);
     if (aggErr) return handleApiError(aggErr);
     if (revErr) return handleApiError(revErr);
+    if (commErr) return handleApiError(commErr);
 
     const activeListings = (allListings ?? []).filter(
       (l) =>
@@ -121,7 +128,23 @@ async function getHandler(
         profileImageUrl: profileUser.profileImageUrl,
         createdAt: profileUser.createdAt,
       },
-      profile: null,
+      // Mirrors the shape this route's own PATCH returns (`{profile: {bio}}`).
+      // This was hard-coded `null`, so the provider bio — which PATCH writes and
+      // the provider profile screen is required to display (mobile Req 6.2.3) —
+      // was unreachable by any reader. Null bio stays null; the field is simply
+      // no longer dropped.
+      profile: { bio: profileUser.bio ?? null },
+      // The home community's badge (mobile P-E14-3). Only the name and whether
+      // the membership is verified: never the id, join code or address. The
+      // primary is always visible (it cannot be hidden), so naming it reveals
+      // nothing the user chose to hide.
+      community: primaryMembership
+        ? {
+            name: primaryMembership.community.name,
+            verified:
+              primaryMembership.membership.verificationStatus === "verified",
+          }
+        : null,
       activeListings,
       reviewsReceived: paginatedReviews?.data ?? [],
       aggregate: aggregate ?? { averageRating: 0, totalReviews: 0 },

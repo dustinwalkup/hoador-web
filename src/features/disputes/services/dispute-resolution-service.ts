@@ -1,8 +1,10 @@
 import {
   disputeDAL,
   auditLogDAL,
+  paymentDAL,
   paymentLifecycleDAL,
   rentalDAL,
+  serviceBookingDAL,
   servicePaymentLifecycleDAL,
 } from "@/dal";
 import { NotFoundError, ValidationError } from "@/dal/errors";
@@ -15,6 +17,9 @@ import { releaseSecurityDeposit } from "@/services/stripe/rental-payments";
 import { sendDisputeNotifications } from "@/features/disputes/notifications/dispute-notifications";
 import { sendOpsAlert } from "@/features/notifications/lib/ops-alerts";
 import { PAYMENT_SERVER_INSTANCE } from "@/services/stripe/server";
+import { createDepositTransfer } from "@/services/stripe/payout";
+import { assertConnectReady } from "@/features/payments/lib/assert-connect-ready";
+import type Stripe from "stripe";
 
 type DepositAction = "capture_full" | "capture_partial" | "release" | "skip";
 
@@ -339,6 +344,21 @@ export class DisputeResolutionService {
       }
 
       await servicePaymentLifecycleDAL.markRefundedAfterDispute(bookingId);
+
+      // The requester was refunded in full, so an `accepted` booking must not
+      // stay completable: completing it used to re-arm the provider's payout
+      // (BIZ-03). A booking already `completed` keeps that status — the work
+      // was done; the payout guard keeps it from being paid. A lost CAS is
+      // fine either way: the payout guard makes every outcome safe.
+      const booking = await serviceBookingDAL.getById(bookingId);
+      if (booking?.status === "accepted") {
+        await serviceBookingDAL.updateIfStatus(bookingId, "accepted", {
+          status: "cancelled",
+          cancelledAt: new Date(),
+          cancelledBy: adminId,
+          cancellationReason: "dispute_favor_renter_refund",
+        });
+      }
     } else if (outcome === "partial_provider" || outcome === "partial_renter") {
       // partialAmount is the amount to refund to the requester (in dollars)
       const refundAmountDollars = partialAmount ?? 0;
@@ -488,6 +508,12 @@ export class DisputeResolutionService {
         performedBy: adminId,
       });
 
+      await DisputeResolutionService.recordServiceRefund(
+        dispute,
+        refund,
+        refundAmountDollars,
+      );
+
       return "refunded";
     } catch (error) {
       const errorMessage =
@@ -507,8 +533,65 @@ export class DisputeResolutionService {
   }
 
   /**
+   * Record a service refund that already went through where the client sees
+   * it: the `payments` row (payment history) and the booking's own refund
+   * columns (booking detail). Without this a dispute refund left both reading
+   * "Paid".
+   *
+   * Never throws: the money has moved and the dispute must still resolve. A
+   * failure alerts ops instead; the `charge.refunded` webhook also records the
+   * payment side if it is delivered.
+   */
+  private static async recordServiceRefund(
+    dispute: DisputeWithRelations,
+    refund: Pick<Stripe.Refund, "id" | "amount">,
+    refundAmountDollars: number | null,
+  ): Promise<void> {
+    const bookingId = dispute.serviceBookingId;
+    if (!bookingId) return;
+
+    try {
+      const payment = await paymentDAL.getByServiceBookingId(bookingId);
+      if (!payment) {
+        throw new Error("No payment row for service booking");
+      }
+
+      // Stripe's figure is what actually went back. The fallbacks cover a
+      // response without one: the requested partial, or the whole charge.
+      const refundAmount =
+        typeof refund.amount === "number"
+          ? (refund.amount / 100).toFixed(2)
+          : refundAmountDollars !== null
+            ? refundAmountDollars.toFixed(2)
+            : payment.amount;
+
+      await paymentDAL.recordRefund(payment.id, {
+        refundedAt: new Date(),
+        refundAmount,
+        refundReason: "dispute_refund",
+      });
+      await serviceBookingDAL.update(bookingId, {
+        refundAmount,
+        stripeRefundId: refund.id,
+      });
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : "Unknown error";
+      console.error("Failed to record service dispute refund:", error);
+      await sendOpsAlert({
+        event: "service_dispute_refund_record_failed",
+        serviceBookingId: bookingId,
+        message: `Refund ${refund.id} succeeded for dispute ${dispute.id} but was not recorded: ${errorMessage}`,
+        metadata: { disputeId: dispute.id, stripeRefundId: refund.id },
+      }).catch(() => {});
+    }
+  }
+
+  /**
    * Capture the security deposit (full or partial) with idempotency.
    * Updates lifecycle on success; records failure in dispute_financial_operations.
+   * A successful capture is then paid on to the owner, which never fails the
+   * capture (BIZ-04).
    */
   private static async executeCapture(
     dispute: DisputeWithRelations,
@@ -528,20 +611,20 @@ export class DisputeResolutionService {
       return "failed";
     }
 
+    let paymentIntent: Stripe.PaymentIntent;
     try {
       const captureAmount =
         depositOp.action === "capture_partial"
           ? depositOp.partialAmountDollars
           : undefined;
 
-      const paymentIntent =
-        await PAYMENT_SERVER_INSTANCE.paymentIntents.capture(
-          securityDepositAuthId,
-          captureAmount != null
-            ? { amount_to_capture: Math.round(captureAmount * 100) }
-            : {},
-          { idempotencyKey: `deposit-capture-${dispute.id}` },
-        );
+      paymentIntent = await PAYMENT_SERVER_INSTANCE.paymentIntents.capture(
+        securityDepositAuthId,
+        captureAmount != null
+          ? { amount_to_capture: Math.round(captureAmount * 100) }
+          : {},
+        { idempotencyKey: `deposit-capture-${dispute.id}` },
+      );
 
       await paymentLifecycleDAL.markDepositCaptured(rentalId);
 
@@ -554,8 +637,6 @@ export class DisputeResolutionService {
         status: "succeeded",
         performedBy: adminId,
       });
-
-      return "captured";
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : "Unknown error";
@@ -570,6 +651,128 @@ export class DisputeResolutionService {
       });
 
       return "failed";
+    }
+
+    await this.payCapturedDepositToOwner(dispute, paymentIntent, adminId);
+    return "captured";
+  }
+
+  /**
+   * Transfer a captured deposit to the owner's Connect account: the full
+   * captured amount, no platform fee (decided 2026-09-24). Capturing used to
+   * be the end of it, so the platform kept money that is the owner's (BIZ-04).
+   *
+   * Never throws. The renter's money has already moved and the resolution
+   * must complete, so a failure (no Connect account, account not ready,
+   * Stripe refusing the transfer) records a failed `transfer_deposit`
+   * operation and alerts ops to pay the owner by hand.
+   */
+  private static async payCapturedDepositToOwner(
+    dispute: DisputeWithRelations,
+    paymentIntent: Stripe.PaymentIntent,
+    adminId: string,
+  ): Promise<void> {
+    const rentalId = dispute.rentalId!;
+    const amountCents = paymentIntent.amount_received;
+    const amount = (amountCents / 100).toFixed(2);
+
+    const fail = async (errorMessage: string) => {
+      try {
+        await disputeDAL.createFinancialOperation({
+          disputeId: dispute.id,
+          operationType: "transfer_deposit",
+          amount,
+          stripePaymentIntentId: paymentIntent.id,
+          status: "failed",
+          errorMessage,
+          performedBy: adminId,
+        });
+      } catch (error) {
+        console.error("Failed to record deposit transfer failure:", error);
+      }
+      await sendOpsAlert({
+        event: "deposit_transfer_failed",
+        rentalId,
+        message: `Captured deposit of $${amount} for dispute ${dispute.id} was not paid to the owner: ${errorMessage}. Transfer it by hand.`,
+        metadata: {
+          disputeId: dispute.id,
+          amountCents,
+          paymentIntentId: paymentIntent.id,
+        },
+        sendEmailAlert: true,
+      }).catch(() => {});
+    };
+
+    if (!(amountCents > 0)) return;
+
+    let transferId: string | null = null;
+    try {
+      const depositChargeId =
+        typeof paymentIntent.latest_charge === "string"
+          ? paymentIntent.latest_charge
+          : (paymentIntent.latest_charge?.id ?? null);
+      if (!depositChargeId) {
+        await fail("The captured deposit has no charge to transfer from");
+        return;
+      }
+
+      const owner = await rentalDAL.getRentalOwnerTransferContext(rentalId);
+      if (!owner?.ownerConnectedAccountId) {
+        await fail("The owner has no Stripe Connect account");
+        return;
+      }
+
+      try {
+        await assertConnectReady(owner.ownerId, {
+          bookingType: "rental",
+          bookingId: rentalId,
+        });
+      } catch (error) {
+        await fail(
+          `The owner's Stripe Connect account is not ready: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
+
+      const transfer = await createDepositTransfer({
+        disputeId: dispute.id,
+        rentalId,
+        ownerId: owner.ownerId,
+        ownerConnectedAccountId: owner.ownerConnectedAccountId,
+        depositChargeId,
+        amountCents,
+      });
+      if (!transfer.success) {
+        await fail(transfer.error);
+        return;
+      }
+      transferId = transfer.transferId;
+
+      await disputeDAL.createFinancialOperation({
+        disputeId: dispute.id,
+        operationType: "transfer_deposit",
+        amount,
+        stripeOperationId: transfer.transferId,
+        stripePaymentIntentId: paymentIntent.id,
+        stripeTransferId: transfer.transferId,
+        status: "succeeded",
+        performedBy: adminId,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (transferId) {
+        // The owner WAS paid; only the record is missing. A failed row here
+        // would read as unpaid and invite paying them twice.
+        await sendOpsAlert({
+          event: "deposit_transfer_unrecorded",
+          rentalId,
+          message: `Captured deposit of $${amount} for dispute ${dispute.id} was transferred (${transferId}) but not recorded: ${message}. Do not pay it again; add the record.`,
+          metadata: { disputeId: dispute.id, amountCents, transferId },
+          sendEmailAlert: true,
+        }).catch(() => {});
+        return;
+      }
+      await fail(`Unexpected error: ${message}`);
     }
   }
 

@@ -4,9 +4,9 @@ import { withRequestLogging } from "@/lib/api/with-request-logging";
 import {
   getAuthenticatedUserResponse,
   handleApiError,
-  requireAdminResponse,
 } from "@/lib/api/route-helpers";
-import { communityDAL, neighborhoodNeedsDAL } from "@/dal";
+import { neighborhoodNeedsDAL } from "@/dal";
+import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
 import {
   updateNeed,
   deleteNeed,
@@ -45,16 +45,15 @@ async function getHandler(_request: NextRequest, { params }: RouteContext) {
     if (!isAdmin && detail.createdByUserId !== userId) {
       // Symmetric visibility (same rule as the feed + listing detail): the need
       // is viewable only if BOTH the viewer and the creator are visible in its
-      // community. A viewer-only check leaks needs whose creator is no longer
-      // visible (e.g. stale community_visibility after a network move).
-      const [viewerVisible, creatorVisible] = await Promise.all([
-        communityDAL.isVisibleInCommunity(userId, detail.communityId),
-        communityDAL.isVisibleInCommunity(
-          detail.createdByUserId,
-          detail.communityId,
-        ),
-      ]);
-      if (!viewerVisible || !creatorVisible) {
+      // community, and neither has hidden the other's home community. A
+      // viewer-only check leaks needs whose creator is no longer visible (e.g.
+      // stale community_visibility after a network move).
+      const visible = await canViewOwnerItem(
+        userId,
+        detail.createdByUserId,
+        detail.communityId,
+      );
+      if (!visible) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
       }
     }
@@ -101,16 +100,18 @@ async function patchHandler(request: NextRequest, { params }: RouteContext) {
 
 /**
  * DELETE /api/needs/[id]
- * Admin-only soft delete.
+ * Soft delete. Creator or admin (P-E13-4 — this was admin-only, while
+ * Req 20.1.3 gives the creator delete alongside edit and close).
  */
 async function deleteHandler(_request: NextRequest, { params }: RouteContext) {
   try {
-    const adminError = await requireAdminResponse();
-    if (adminError) return adminError;
+    const authResult = await getAuthenticatedUserResponse();
+    if (authResult instanceof NextResponse) return authResult;
+    const { userId, isAdmin } = authResult;
 
     const { id } = await params;
 
-    await deleteNeed(id, { isAdmin: true });
+    await deleteNeed(id, { userId, isAdmin });
     return NextResponse.json({ success: true });
   } catch (error) {
     return handleApiError(error);

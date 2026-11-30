@@ -8,7 +8,14 @@ const nextConfig: NextConfig = {
   // libvips `.so`, so the Linux function ships without libvips-cpp and every
   // route in sharp's import graph (all of /api/listings/**) crashes with a
   // dlopen failure that Next renders as a generic 500 HTML page.
-  serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core", "sharp"],
+  // `unpdf` (/legal/privacy reads the policy PDF) loads its bundled PDF.js by a
+  // dynamic import of its own subpath, which is safest left to Node.
+  serverExternalPackages: [
+    "@sparticuz/chromium",
+    "puppeteer-core",
+    "sharp",
+    "unpdf",
+  ],
   outputFileTracingIncludes: {
     "/api/internal/generate-rental-agreement": [
       "./node_modules/@sparticuz/chromium/bin/**",
@@ -76,6 +83,22 @@ const nextConfig: NextConfig = {
           {
             key: "Content-Type",
             value: "application/manifest+json",
+          },
+        ],
+      },
+      {
+        // Apple/iOS fetch the AASA over their CDN and expect JSON. The file has
+        // no extension, so pin the content type rather than relying on Vercel's
+        // default. Universal links (P3) associate www.hoador.com (prod) and
+        // staging.hoador.com (staging) with the app; the apex hoador.com cannot
+        // serve this (it 307-redirects to www). Its Android twin,
+        // `assetlinks.json`, needs no entry here: the `.json` extension already
+        // gets `application/json`. Neither may redirect; Android won't follow one.
+        source: "/.well-known/apple-app-site-association",
+        headers: [
+          {
+            key: "Content-Type",
+            value: "application/json",
           },
         ],
       },

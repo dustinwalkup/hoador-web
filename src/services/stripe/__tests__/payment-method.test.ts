@@ -5,7 +5,6 @@ const mockPaymentMethodsDetach = vi.fn();
 const mockPaymentMethodsList = vi.fn();
 const mockCustomersUpdate = vi.fn();
 const mockCustomersRetrieve = vi.fn();
-const mockFindFailedDepositsForRenter = vi.fn();
 const mockUpdateDepositHoldStatus = vi.fn();
 const mockGetStripeCustomerId = vi.fn();
 const mockFindPaymentFailedByRequester = vi.fn();
@@ -27,9 +26,9 @@ vi.mock("@/services/stripe/server", () => ({
 }));
 
 vi.mock("@/dal", () => ({
+  // Not used by payment-method.ts; present so the tests can assert that a card
+  // change never touches rental deposit holds.
   paymentLifecycleDAL: {
-    findFailedDepositsForRenter: (...args: unknown[]) =>
-      mockFindFailedDepositsForRenter(...args),
     updateDepositHoldStatus: (...args: unknown[]) =>
       mockUpdateDepositHoldStatus(...args),
   },
@@ -55,16 +54,15 @@ import {
   attachPaymentMethod,
   setDefaultPaymentMethod,
   detachPaymentMethod,
-  recoverFailedDeposits,
   recoverFailedServiceBookings,
   getStripeCustomerContext,
   listStripeCardPaymentMethodsForUser,
+  detachAllPaymentMethodsForCustomer,
 } from "../payment-method";
 
 describe("PaymentMethodService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockFindFailedDepositsForRenter.mockResolvedValue([]);
     mockFindPaymentFailedByRequester.mockResolvedValue([]);
     mockSendPaymentMethodUpdatedProviderNotification.mockResolvedValue(
       undefined,
@@ -94,25 +92,12 @@ describe("PaymentMethodService", () => {
       expect(result).toEqual(mockPM);
     });
 
-    it("calls recoverFailedDeposits after successful attach", async () => {
+    it("leaves failed deposit holds for the renter's retry", async () => {
       mockPaymentMethodsAttach.mockResolvedValue({ id: "pm_123" });
-      const failedDeposits = [
-        { rentalId: "rental-1" },
-        { rentalId: "rental-2" },
-      ];
-      mockFindFailedDepositsForRenter.mockResolvedValue(failedDeposits);
 
       await attachPaymentMethod("cus_123", "pm_456", "renter-1");
 
-      expect(mockFindFailedDepositsForRenter).toHaveBeenCalledWith("renter-1");
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-        "rental-1",
-        "scheduled",
-      );
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-        "rental-2",
-        "scheduled",
-      );
+      expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalled();
     });
 
     it("throws on Stripe API failure", async () => {
@@ -137,18 +122,12 @@ describe("PaymentMethodService", () => {
       });
     });
 
-    it("calls recoverFailedDeposits after success", async () => {
+    it("leaves failed deposit holds for the renter's retry", async () => {
       mockCustomersUpdate.mockResolvedValue({});
-      const failedDeposits = [{ rentalId: "rental-1" }];
-      mockFindFailedDepositsForRenter.mockResolvedValue(failedDeposits);
 
       await setDefaultPaymentMethod("cus_123", "pm_456", "renter-1");
 
-      expect(mockFindFailedDepositsForRenter).toHaveBeenCalledWith("renter-1");
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-        "rental-1",
-        "scheduled",
-      );
+      expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalled();
     });
 
     it("throws on Stripe API failure", async () => {
@@ -176,56 +155,69 @@ describe("PaymentMethodService", () => {
     });
   });
 
-  describe("recoverFailedDeposits", () => {
-    it("resets each failed deposit to 'scheduled'", async () => {
-      const failedDeposits = [
-        { rentalId: "rental-1" },
-        { rentalId: "rental-2" },
-        { rentalId: "rental-3" },
-      ];
-      mockFindFailedDepositsForRenter.mockResolvedValue(failedDeposits);
-
-      await recoverFailedDeposits("renter-1");
-
-      expect(mockFindFailedDepositsForRenter).toHaveBeenCalledWith("renter-1");
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledTimes(3);
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-        "rental-1",
-        "scheduled",
-      );
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-        "rental-2",
-        "scheduled",
-      );
-      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-        "rental-3",
-        "scheduled",
-      );
+  /**
+   * BIZ-07: account deletion detaches every card Stripe holds for the
+   * customer. The local card table is never written by the app, so the list
+   * must come from Stripe, across every page.
+   */
+  describe("detachAllPaymentMethodsForCustomer", () => {
+    /** Stripe's list result is async-iterable across every page. */
+    const cards = (...ids: string[]) => ({
+      async *[Symbol.asyncIterator]() {
+        for (const id of ids) yield { id };
+      },
     });
 
-    it("does nothing when no failed deposits exist", async () => {
-      mockFindFailedDepositsForRenter.mockResolvedValue([]);
+    it("detaches each of the customer's cards", async () => {
+      mockPaymentMethodsList.mockReturnValue(cards("pm_1", "pm_2", "pm_3"));
+      mockPaymentMethodsDetach.mockResolvedValue({});
 
-      await recoverFailedDeposits("renter-1");
+      const result = await detachAllPaymentMethodsForCustomer("cus_1");
 
-      expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalled();
-    });
-
-    it("swallows errors and does not throw", async () => {
-      mockFindFailedDepositsForRenter.mockRejectedValue(
-        new Error("DB connection error"),
+      expect(mockPaymentMethodsList).toHaveBeenCalledWith(
+        expect.objectContaining({ customer: "cus_1", type: "card" }),
       );
-
-      await expect(recoverFailedDeposits("renter-1")).resolves.toBeUndefined();
+      expect(mockPaymentMethodsDetach).toHaveBeenCalledTimes(3);
+      expect(mockPaymentMethodsDetach).toHaveBeenCalledWith("pm_3");
+      expect(result).toEqual({ detached: 3, failed: 0 });
     });
 
-    it("swallows errors from updateDepositHoldStatus", async () => {
-      mockFindFailedDepositsForRenter.mockResolvedValue([
-        { rentalId: "rental-1" },
+    // Detaching while paging would move Stripe's cursor and skip cards.
+    it("lists every card before detaching any", async () => {
+      const order: string[] = [];
+      mockPaymentMethodsList.mockReturnValue({
+        async *[Symbol.asyncIterator]() {
+          for (const id of ["pm_1", "pm_2"]) {
+            order.push(`list:${id}`);
+            yield { id };
+          }
+        },
+      });
+      mockPaymentMethodsDetach.mockImplementation(async (id: string) => {
+        order.push(`detach:${id}`);
+      });
+
+      await detachAllPaymentMethodsForCustomer("cus_1");
+
+      expect(order).toEqual([
+        "list:pm_1",
+        "list:pm_2",
+        "detach:pm_1",
+        "detach:pm_2",
       ]);
-      mockUpdateDepositHoldStatus.mockRejectedValue(new Error("Update failed"));
+    });
 
-      await expect(recoverFailedDeposits("renter-1")).resolves.toBeUndefined();
+    it("keeps going past a failed detach and counts it", async () => {
+      mockPaymentMethodsList.mockReturnValue(cards("pm_1", "pm_2", "pm_3"));
+      mockPaymentMethodsDetach
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(new Error("stripe down"))
+        .mockResolvedValueOnce({});
+
+      const result = await detachAllPaymentMethodsForCustomer("cus_1");
+
+      expect(mockPaymentMethodsDetach).toHaveBeenCalledTimes(3);
+      expect(result).toEqual({ detached: 2, failed: 1 });
     });
   });
 
@@ -278,7 +270,7 @@ describe("PaymentMethodService", () => {
       ).toHaveBeenCalledTimes(1);
       expect(
         mockSendPaymentMethodUpdatedProviderNotification,
-      ).toHaveBeenCalledWith("prov-2", failedBookings[1]);
+      ).toHaveBeenCalledWith("prov-2", failedBookings[1], "user-1");
     });
 
     it("does nothing when there are no failed bookings", async () => {

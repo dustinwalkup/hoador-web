@@ -1,4 +1,5 @@
 import {
+  type SQL,
   eq,
   count,
   sql,
@@ -14,6 +15,8 @@ import {
 
 import { geocodeAddress } from "@/services/geocoding";
 import { schema } from "@/db/schemas";
+import { account, session } from "@/db/schemas/user.schema";
+import { pushSubscriptions } from "@/db/schemas/notifications.schema";
 import { BaseDAL } from "./base";
 import {
   type CreateUserDTO,
@@ -28,7 +31,12 @@ import {
   type AdminUserDetail,
   UserProfile,
 } from "./types";
-import { ConflictError, NotFoundError } from "./errors";
+import {
+  ConflictError,
+  DALError,
+  NotFoundError,
+  ValidationError,
+} from "./errors";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
 
 const {
@@ -36,10 +44,38 @@ const {
   userPreferences,
   userAddresses,
   rentals,
+  rentalRequests,
+  payments,
   listings,
   communityMemberships,
   blindReviews,
 } = schema;
+
+/**
+ * `user.name` recomposed from first + last, for a write that sets either.
+ *
+ * `name` is what earnings rows, notification senders, message search, web's
+ * nav and the mobile avatar all read, but only sign-up ever wrote it. A rename
+ * through PATCH /api/profile or onboarding changed first/last and left every
+ * one of those showing the old name (mobile P-E14-2).
+ *
+ * One SQL expression rather than a read-then-write: a field the write doesn't
+ * set is read from the row being updated (UPDATE sees the pre-update values),
+ * so a first-name-only change keeps the stored last name. Blank or null parts
+ * are skipped, and if both are blank the old `name` stays: the column is NOT
+ * NULL, and an empty display name is worse than a stale one.
+ */
+function composedNameSql(
+  firstName: string | null | undefined,
+  lastName: string | null | undefined,
+): SQL | undefined {
+  if (firstName === undefined && lastName === undefined) return undefined;
+  const first =
+    firstName === undefined ? sql`${user.firstName}` : sql`${firstName}::text`;
+  const last =
+    lastName === undefined ? sql`${user.lastName}` : sql`${lastName}::text`;
+  return sql`coalesce(nullif(concat_ws(' ', nullif(btrim(${first}), ''), nullif(btrim(${last}), '')), ''), ${user.name})`;
+}
 
 type UpdateUserPreferencesDTO = Partial<
   Omit<
@@ -78,10 +114,12 @@ export class UserDAL extends BaseDAL {
     const { street, city, state, zipCode, unit } = addressData;
 
     // Basic validation
-    if (!street?.trim()) throw new Error("Street address is required");
-    if (!city?.trim()) throw new Error("City is required");
-    if (!state?.trim()) throw new Error("State is required");
-    if (!zipCode?.trim()) throw new Error("ZIP code is required");
+    if (!street?.trim())
+      throw new ValidationError("Street address is required", "street");
+    if (!city?.trim()) throw new ValidationError("City is required", "city");
+    if (!state?.trim()) throw new ValidationError("State is required", "state");
+    if (!zipCode?.trim())
+      throw new ValidationError("ZIP code is required", "zipCode");
 
     // Format ZIP code (remove spaces, ensure 5 or 9 digit format)
     const cleanedZip = zipCode.replace(/\D/g, "");
@@ -89,7 +127,7 @@ export class UserDAL extends BaseDAL {
     if (cleanedZip.length === 9) {
       formattedZip = `${cleanedZip.slice(0, 5)}-${cleanedZip.slice(5)}`;
     } else if (cleanedZip.length !== 5) {
-      throw new Error("ZIP code must be 5 or 9 digits");
+      throw new ValidationError("ZIP code must be 5 or 9 digits", "zipCode");
     }
 
     return {
@@ -213,9 +251,17 @@ export class UserDAL extends BaseDAL {
         sanitizedUpdates.bio = sanitizeTextWithMaxLength(updates.bio, 500);
       }
 
+      const name = composedNameSql(
+        sanitizedUpdates.firstName,
+        sanitizedUpdates.lastName,
+      );
       const [updatedUser] = await this.db
         .update(user)
-        .set({ ...sanitizedUpdates, updatedAt: new Date() })
+        .set({
+          ...sanitizedUpdates,
+          ...(name ? { name } : {}),
+          updatedAt: new Date(),
+        })
         .where(eq(user.id, id))
         .returning();
 
@@ -229,6 +275,44 @@ export class UserDAL extends BaseDAL {
     }
   }
 
+  /**
+   * Finish onboarding: write the profile and move `incomplete_profile` →
+   * `active`, in one compare-and-set. `updateUser` used to write
+   * `status: "active"` unconditionally, so a suspended user could reactivate
+   * themselves by re-posting onboarding (SEC-01).
+   *
+   * @throws ConflictError when the account is not `incomplete_profile`
+   */
+  async completeOnboarding(
+    userId: string,
+    profileData: Pick<
+      UpdateUserDTO,
+      "firstName" | "lastName" | "phone" | "bio" | "profileImageUrl"
+    >,
+  ): Promise<UserProfile> {
+    try {
+      const name = composedNameSql(profileData.firstName, profileData.lastName);
+      const [updated] = await this.db
+        .update(user)
+        .set({
+          ...profileData,
+          ...(name ? { name } : {}),
+          status: "active",
+          updatedAt: new Date(),
+        })
+        .where(and(eq(user.id, userId), eq(user.status, "incomplete_profile")))
+        .returning();
+      if (!updated) {
+        throw new ConflictError(
+          "Onboarding cannot be completed from the current account status.",
+        );
+      }
+      return this.getUserById(userId);
+    } catch (error) {
+      this.handleError(error, "completeOnboarding");
+    }
+  }
+
   // Method to update current user (convenience method)
   async updateCurrentUser(
     userId: string,
@@ -238,6 +322,36 @@ export class UserDAL extends BaseDAL {
       return this.updateUser(userId, updates);
     } catch (error) {
       this.handleError(error, "updateCurrentUser");
+    }
+  }
+
+  /**
+   * Whether the user ever paid or was paid, or ever took part in a rental
+   * request as renter or owner. Hard-deleting such a user cascades into
+   * payment, payout and agreement records that must be retained (DB-01), so
+   * the admin delete refuses them.
+   */
+  async hasFinancialHistory(userId: string): Promise<boolean> {
+    try {
+      const [payment] = await this.db
+        .select({ id: payments.id })
+        .from(payments)
+        .where(or(eq(payments.payerId, userId), eq(payments.payeeId, userId)))
+        .limit(1);
+      if (payment) return true;
+      const [request] = await this.db
+        .select({ id: rentalRequests.id })
+        .from(rentalRequests)
+        .where(
+          or(
+            eq(rentalRequests.renterId, userId),
+            eq(rentalRequests.ownerId, userId),
+          ),
+        )
+        .limit(1);
+      return request !== undefined;
+    } catch (error) {
+      this.handleError(error, "hasFinancialHistory");
     }
   }
 
@@ -405,6 +519,25 @@ export class UserDAL extends BaseDAL {
   /**
    * Returns the user's Stripe customer ID, or null if none exists.
    */
+  /**
+   * Whether the user can still be charged: an `active` account that has not
+   * self-deleted. The same test the approve/accept claims apply atomically
+   * (BIZ-07); this is the cheap pre-check that gives the caller a clear error
+   * before any Stripe work.
+   */
+  async isActiveAccount(userId: string): Promise<boolean> {
+    try {
+      const [u] = await this.db
+        .select({ status: user.status, anonymizedAt: user.anonymizedAt })
+        .from(user)
+        .where(eq(user.id, userId))
+        .limit(1);
+      return !!u && u.status === "active" && u.anonymizedAt === null;
+    } catch (error) {
+      this.handleError(error, "isActiveAccount");
+    }
+  }
+
   async getStripeCustomerId(userId: string): Promise<string | null> {
     try {
       const [u] = await this.db
@@ -480,6 +613,24 @@ export class UserDAL extends BaseDAL {
     try {
       if (updates.status !== undefined) {
         await this.updateUserStatus(userId, updates.status);
+        // A suspension that leaves the sessions alive suspends nothing: they
+        // refresh on use and would keep working for as long as they are used
+        // (SEC-01). Covers the single-user PATCH and bulk actions alike.
+        if (updates.status === "suspended" || updates.status === "inactive") {
+          await this.db.delete(session).where(eq(session.userId, userId));
+          // Each device learns it is signed out from a 401, with no cookie
+          // left to unsubscribe itself, so its pushes would keep arriving
+          // (UAT E2E-015). It registers again on its next sign-in.
+          await this.db
+            .update(pushSubscriptions)
+            .set({ isActive: false, updatedAt: new Date() })
+            .where(
+              and(
+                eq(pushSubscriptions.userId, userId),
+                eq(pushSubscriptions.isActive, true),
+              ),
+            );
+        }
       }
       if (updates.userType !== undefined) {
         await this.db
@@ -644,7 +795,7 @@ export class UserDAL extends BaseDAL {
       const geo = await geocodeAddress(input);
 
       if (!geo) {
-        throw new Error("Failed to geocode address");
+        throw new DALError("Failed to geocode address", "GEOCODE_FAILED", 500);
       }
 
       const { latitude, longitude } = geo;
@@ -1276,6 +1427,47 @@ export class UserDAL extends BaseDAL {
         .where(eq(user.id, userId));
     } catch (error) {
       this.handleError(error, "updateReviewAggregate");
+    }
+  }
+
+  /**
+   * The user's Sign in with Apple account row: its id and the Apple user id
+   * (`sub`) it is linked to. `null` if they have never signed in with Apple.
+   */
+  async getAppleAccount(
+    userId: string,
+  ): Promise<{ id: string; appleUserId: string } | null> {
+    try {
+      const [row] = await this.db
+        .select({ id: account.id, appleUserId: account.accountId })
+        .from(account)
+        .where(and(eq(account.userId, userId), eq(account.providerId, "apple")))
+        .limit(1);
+      return row ?? null;
+    } catch (error) {
+      this.handleError(error, "getAppleAccount");
+    }
+  }
+
+  /**
+   * Stores the refresh token from a native Apple sign-in, with the client it
+   * was issued to, replacing any earlier pair. Deletion revokes it.
+   */
+  async setAppleRefreshToken(
+    accountId: string,
+    { refreshToken, clientId }: { refreshToken: string; clientId: string },
+  ): Promise<void> {
+    try {
+      await this.db
+        .update(account)
+        .set({
+          appleRefreshToken: refreshToken,
+          appleClientId: clientId,
+          updatedAt: new Date(),
+        })
+        .where(eq(account.id, accountId));
+    } catch (error) {
+      this.handleError(error, "setAppleRefreshToken");
     }
   }
 }

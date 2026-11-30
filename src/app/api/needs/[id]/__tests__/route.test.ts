@@ -34,6 +34,7 @@ vi.mock("@/features/auth/utils/session", () => ({
 const mockGetNeedDetail = vi.fn();
 const mockGetVisibleCommunityIds = vi.fn();
 const mockIsVisibleInCommunity = vi.fn();
+const mockAreMutuallyVisible = vi.fn();
 const mockGetUserPrimaryLocation = vi.fn();
 
 vi.mock("@/dal", () => ({
@@ -46,6 +47,7 @@ vi.mock("@/dal", () => ({
     getVisibleCommunityIds: (...a: unknown[]) =>
       mockGetVisibleCommunityIds(...a),
     isVisibleInCommunity: (...a: unknown[]) => mockIsVisibleInCommunity(...a),
+    areMutuallyVisible: (...a: unknown[]) => mockAreMutuallyVisible(...a),
   },
 }));
 
@@ -105,6 +107,7 @@ beforeEach(() => {
   mockGetNeedDetail.mockResolvedValue(OPEN_NEED_DETAIL);
   mockGetVisibleCommunityIds.mockResolvedValue(["comm-1"]);
   mockIsVisibleInCommunity.mockResolvedValue(true);
+  mockAreMutuallyVisible.mockResolvedValue(true);
   mockGetUserPrimaryLocation.mockResolvedValue(null);
   mockUpdateNeed.mockResolvedValue({ ...OPEN_NEED_DETAIL, title: "Updated" });
   mockDeleteNeed.mockResolvedValue(undefined);
@@ -168,6 +171,19 @@ describe("GET /api/needs/[id]", () => {
     const { GET } = await import("../route");
     const res = await GET(getReq("need-1"), params("need-1"));
     expect(res.status).toBe(404);
+  });
+
+  // SETTINGS-004: the creator hid the viewer's home community (or the viewer
+  // hid the creator's). Both are visible in the need's own community, which
+  // is the creator's unhideable home, so only the member check catches it.
+  it("returns 404 when the creator and viewer have hidden each other's communities", async () => {
+    mockGetAuthenticatedUserResponse.mockResolvedValue(AUTH_OTHER);
+    mockIsVisibleInCommunity.mockResolvedValue(true);
+    mockAreMutuallyVisible.mockResolvedValue(false);
+    const { GET } = await import("../route");
+    const res = await GET(getReq("need-1"), params("need-1"));
+    expect(res.status).toBe(404);
+    expect(mockAreMutuallyVisible).toHaveBeenCalledWith("user-2", "user-1");
   });
 
   it("allows admin to view any need without visibility check", async () => {
@@ -262,25 +278,53 @@ describe("PATCH /api/needs/[id]", () => {
 // DELETE /api/needs/[id]
 // =============================================================================
 
+// P-E13-4: delete was gated on `requireAdminResponse()` and the service threw
+// "Only admins may delete a Neighborhood Need." before it looked at ownership,
+// while Req 20.1.3 gives the creator delete alongside edit and close. The route
+// now authenticates and hands ownership to the service, which is where the
+// other two already decided it.
 describe("DELETE /api/needs/[id]", () => {
-  it("returns 403 for non-admin", async () => {
-    mockRequireAdminResponse.mockResolvedValue(
-      NextResponse.json(
-        { error: "Admin privileges required" },
-        { status: 403 },
-      ),
+  it("returns 401 when unauthenticated", async () => {
+    mockGetAuthenticatedUserResponse.mockResolvedValue(
+      NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    );
+    const { DELETE } = await import("../route");
+    const res = await DELETE(deleteReq("need-1"), params("need-1"));
+    expect(res.status).toBe(401);
+    expect(mockDeleteNeed).not.toHaveBeenCalled();
+  });
+
+  it("no longer requires admin — a signed-in user reaches the service", async () => {
+    const { DELETE } = await import("../route");
+    const res = await DELETE(deleteReq("need-1"), params("need-1"));
+    expect(res.status).toBe(200);
+    expect(mockDeleteNeed).toHaveBeenCalledWith("need-1", {
+      userId: "user-1",
+      isAdmin: false,
+    });
+    expect(mockRequireAdminResponse).not.toHaveBeenCalled();
+  });
+
+  it("passes isAdmin through for an admin", async () => {
+    mockGetAuthenticatedUserResponse.mockResolvedValue({
+      userId: "admin-1",
+      isAdmin: true,
+    });
+    const { DELETE } = await import("../route");
+    await DELETE(deleteReq("need-1"), params("need-1"));
+    expect(mockDeleteNeed).toHaveBeenCalledWith("need-1", {
+      userId: "admin-1",
+      isAdmin: true,
+    });
+  });
+
+  it("returns 403 when the service refuses a non-owner", async () => {
+    mockDeleteNeed.mockRejectedValue(
+      new ForbiddenError("Only the owner or an admin may delete this Need."),
     );
     const { DELETE } = await import("../route");
     const res = await DELETE(deleteReq("need-1"), params("need-1"));
     expect(res.status).toBe(403);
-    expect(mockDeleteNeed).not.toHaveBeenCalled();
-  });
-
-  it("returns 200 for admin soft-delete", async () => {
-    const { DELETE } = await import("../route");
-    const res = await DELETE(deleteReq("need-1"), params("need-1"));
-    expect(res.status).toBe(200);
-    expect(mockDeleteNeed).toHaveBeenCalledWith("need-1", { isAdmin: true });
   });
 
   it("returns 400 when need does not exist", async () => {

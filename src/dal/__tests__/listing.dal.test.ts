@@ -1,8 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { listingDAL } from "../index";
 import { NotFoundError, ValidationError } from "../errors";
 import { mockListing } from "@/test/fixtures/listings";
 import { db } from "@/db/db";
+import { PRIVACY_GRID_DEGREES } from "@/lib/utils/geo-privacy";
+import { listings } from "@/db/schemas/listings.schema";
+import { ownerVisibleToViewerHome } from "../visibility-sql";
 
 // Mock dependencies
 vi.mock("@/features/auth/utils/session");
@@ -395,6 +399,128 @@ describe("ListingDAL", () => {
     });
   });
 
+  // P-E10-2. `updateListing` resubmits a rejected listing on any field edit; it
+  // must also clear the reason, or every consumer that renders `rejectionReason`
+  // shows a rejection banner on a listing that is queued for review.
+  describe("updateListing — resubmit clears the rejection reason (P-E10-2)", () => {
+    /**
+     * Capture what `.set()` receives — that object is the whole behaviour under
+     * test — and stub out the `getListingById` read `updateListing` ends with.
+     */
+    const arrangeUpdate = (currentApprovalStatus: string) => {
+      const capturedSet: Record<string, unknown>[] = [];
+      const mockReturning = vi.fn().mockResolvedValue([mockListing]);
+      const mockWhere = vi.fn().mockReturnValue({ returning: mockReturning });
+      const mockSet = vi.fn((data: Record<string, unknown>) => {
+        capturedSet.push(data);
+        return { where: mockWhere };
+      });
+      vi.mocked(db.update).mockReturnValue({ set: mockSet } as any);
+
+      // reviewEvents insert on the resubmit path
+      vi.mocked(db.insert).mockReturnValue({
+        values: vi.fn().mockResolvedValue(undefined),
+      } as any);
+
+      // getListingById's tail reads
+      const mockOrderBy = vi.fn().mockResolvedValue([]);
+      const mockWhereSel = vi.fn().mockReturnValue({ orderBy: mockOrderBy });
+      vi.mocked(db.select).mockImplementation(
+        () =>
+          ({ from: vi.fn().mockReturnValue({ where: mockWhereSel }) }) as any,
+      );
+      vi.mocked(db.query.blindReviews.findMany).mockResolvedValue([]);
+      vi.mocked(db.query.userFavorites.findFirst).mockResolvedValue(undefined);
+      vi.mocked(db.query.userAddresses.findFirst).mockResolvedValue(undefined);
+
+      vi.mocked(db.query.listings.findFirst)
+        .mockResolvedValueOnce({
+          ownerId: "user-123",
+          communityId: "community-123",
+          approvalStatus: currentApprovalStatus,
+        } as any)
+        .mockResolvedValueOnce({
+          ...mockListing,
+          owner: {
+            id: "user-123",
+            firstName: "John",
+            lastName: "Doe",
+            createdAt: new Date("2024-01-01"),
+          },
+          category: { id: "category-123", name: "Power Tools", icon: "drill" },
+          reviews: [],
+          availability: [],
+        } as any);
+
+      return { capturedSet };
+    };
+
+    it("clears rejectionReason when a rejected listing is edited", async () => {
+      const { capturedSet } = arrangeUpdate("rejected");
+
+      await listingDAL.updateListing(
+        "listing-123",
+        { name: "Fixed the title" },
+        "user-123",
+      );
+
+      expect(capturedSet[0]).toMatchObject({
+        approvalStatus: "pending_review",
+        rejectionReason: null,
+      });
+    });
+
+    it("does not touch rejectionReason when an approved listing is edited", async () => {
+      const { capturedSet } = arrangeUpdate("approved");
+
+      await listingDAL.updateListing(
+        "listing-123",
+        { name: "New name" },
+        "user-123",
+      );
+
+      // Req 2.7.1: field edits on an approved listing don't re-review, and there
+      // is no reason to clear.
+      expect(capturedSet[0]).not.toHaveProperty("approvalStatus");
+      expect(capturedSet[0]).not.toHaveProperty("rejectionReason");
+    });
+
+    it("does not touch rejectionReason when a pending listing is edited", async () => {
+      const { capturedSet } = arrangeUpdate("pending_review");
+
+      await listingDAL.updateListing(
+        "listing-123",
+        { name: "New name" },
+        "user-123",
+      );
+
+      expect(capturedSet[0]).not.toHaveProperty("approvalStatus");
+      expect(capturedSet[0]).not.toHaveProperty("rejectionReason");
+    });
+
+    it("still records the provider_resubmitted review event", async () => {
+      arrangeUpdate("rejected");
+      const mockValues = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(db.insert).mockReturnValue({ values: mockValues } as any);
+
+      await listingDAL.updateListing(
+        "listing-123",
+        { name: "Fixed" },
+        "user-123",
+      );
+
+      // The durable history lives here, which is why clearing the scalar is safe.
+      expect(mockValues).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entityKind: "tool_listing",
+          entityId: "listing-123",
+          eventType: "provider_resubmitted",
+          actorUserId: "user-123",
+        }),
+      );
+    });
+  });
+
   describe("updateListingStatus", () => {
     it("should update status when user is owner", async () => {
       // Arrange
@@ -426,31 +552,77 @@ describe("ListingDAL", () => {
     // The DAL no longer performs ownership verification, so this test is no longer applicable
   });
 
+  /**
+   * DB-01: a listing with any rental request is archived, never deleted —
+   * the hard delete cascaded into payments, payout rows and agreements.
+   */
   describe("deleteListing", () => {
-    it("should soft delete listing when user is owner", async () => {
-      // Arrange
-      const listingId = "listing-123";
-
-      const mockReturning = vi
-        .fn()
-        .mockResolvedValue([{ ...mockListing, status: "archived" }]);
-      const mockWhere = vi.fn().mockReturnValue({
-        returning: mockReturning,
-      });
-
-      vi.mocked(db.delete).mockReturnValue({
-        where: mockWhere,
+    /**
+     * First select: the rental-history probe. Second, only on the hard-delete
+     * branch: the image pathnames. Queue only what the branch reads, or a
+     * leftover once-value leaks into later tests.
+     */
+    const stubSelects = (history: unknown[], images?: unknown[]) => {
+      const select = vi.mocked(db.select).mockReturnValueOnce({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            limit: vi.fn().mockResolvedValue(history),
+          }),
+        }),
       } as any);
+      if (images) {
+        select.mockReturnValueOnce({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockResolvedValue(images),
+          }),
+        } as any);
+      }
+    };
 
-      // Act
-      await listingDAL.deleteListing(listingId);
+    it("archives a listing with rental history instead of deleting it", async () => {
+      stubSelects([{ id: "request-1" }]);
+      const mockSet = vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          returning: vi.fn().mockResolvedValue([{ id: "listing-123" }]),
+        }),
+      });
+      vi.mocked(db.update).mockReturnValue({ set: mockSet } as any);
 
-      // Assert
-      expect(db.delete).toHaveBeenCalled();
+      await listingDAL.deleteListing("listing-123");
+
+      expect(mockSet).toHaveBeenCalledWith(
+        expect.objectContaining({ isActive: false }),
+      );
+      expect(db.delete).not.toHaveBeenCalled();
     });
 
-    // Note: Ownership checks are now done at the caller level (API routes/server actions)
-    // The DAL no longer performs ownership verification, so this test is no longer applicable
+    it("throws NotFoundError when archiving a listing that does not exist", async () => {
+      stubSelects([{ id: "request-1" }]);
+      vi.mocked(db.update).mockReturnValue({
+        set: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            returning: vi.fn().mockResolvedValue([]),
+          }),
+        }),
+      } as any);
+
+      await expect(listingDAL.deleteListing("missing")).rejects.toThrow(
+        NotFoundError,
+      );
+    });
+
+    it("hard-deletes a listing that never had a rental request", async () => {
+      stubSelects([], []);
+      const mockWhere = vi.fn().mockReturnValue({
+        returning: vi.fn().mockResolvedValue([mockListing]),
+      });
+      vi.mocked(db.delete).mockReturnValue({ where: mockWhere } as any);
+
+      await listingDAL.deleteListing("listing-123");
+
+      expect(db.delete).toHaveBeenCalledTimes(1);
+      expect(db.update).not.toHaveBeenCalled();
+    });
   });
 
   describe("searchListings", () => {
@@ -470,7 +642,7 @@ describe("ListingDAL", () => {
       const mockFromCount = vi.fn().mockReturnValue({
         innerJoin: mockInnerJoin1Count,
       });
-      return { mockFromCount };
+      return { mockFromCount, mockWhereCount };
     };
 
     // Builds the data-query mock chain (3 inner joins + 1 left join, then
@@ -491,7 +663,7 @@ describe("ListingDAL", () => {
         innerJoin: mockInnerJoin2,
       });
       const mockFrom = vi.fn().mockReturnValue({ innerJoin: mockInnerJoin1 });
-      return { mockFrom };
+      return { mockFrom, mockWhere };
     };
 
     it("should return paginated search results", async () => {
@@ -545,9 +717,16 @@ describe("ListingDAL", () => {
           }),
         });
         // Simpler: return a from that supports both `.where().limit()` and `.where()` patterns.
+        // Supports `.where().limit()`, `.where().orderBy().limit()` (the
+        // first-image lookup now sorts by orderIndex ascending instead of
+        // matching `= 0`), and a bare awaited `.where()`.
         const flexibleFrom = vi.fn().mockReturnValue({
           where: () => ({
             limit: vi.fn().mockResolvedValue([]),
+            orderBy: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([]),
+              then: (resolve: (value: any) => void) => resolve([]),
+            }),
             then: (resolve: (value: any) => void) => resolve([]),
           }),
         });
@@ -676,9 +855,16 @@ describe("ListingDAL", () => {
         if ((db.select as any).mock.calls.length === 1) {
           return { from: mockFromCount } as any;
         }
+        // Supports `.where().limit()`, `.where().orderBy().limit()` (the
+        // first-image lookup now sorts by orderIndex ascending instead of
+        // matching `= 0`), and a bare awaited `.where()`.
         const flexibleFrom = vi.fn().mockReturnValue({
           where: () => ({
             limit: vi.fn().mockResolvedValue([]),
+            orderBy: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([]),
+              then: (resolve: (value: any) => void) => resolve([]),
+            }),
             then: (resolve: (value: any) => void) => resolve([]),
           }),
         });
@@ -701,6 +887,195 @@ describe("ListingDAL", () => {
       expect(result.data).toHaveLength(1);
       expect(result.pagination.total).toBe(1);
       expect(db.selectDistinct).toHaveBeenCalledTimes(1);
+    });
+
+    it("loads every listing's first image in one query, lowest orderIndex first", async () => {
+      // Arrange — three listings; the images query returns rows already sorted
+      // by orderIndex ascending, as the database would.
+      vi.mocked(db.query.userAddresses.findFirst).mockResolvedValue(
+        null as any,
+      );
+
+      const row = (id: string) => ({
+        listing: { ...mockListing, id },
+        category: { id: "category-1", name: "Tools", icon: null },
+        owner: { id: "owner-1", firstName: "Alice", lastName: "Doe" },
+      });
+      const { mockFromCount } = buildCountChain(3);
+      const { mockFrom } = buildDataChain([
+        row("listing-a"),
+        row("listing-b"),
+        row("listing-c"),
+      ]);
+
+      const mockImagesOrderBy = vi.fn().mockResolvedValue([
+        // listing-a's orderIndex-0 image was deleted; index 1 is now first.
+        { listingId: "listing-a", imageUrl: "https://img/a-1.jpg" },
+        { listingId: "listing-b", imageUrl: "https://img/b-0.jpg" },
+        { listingId: "listing-a", imageUrl: "https://img/a-2.jpg" },
+        { listingId: "listing-b", imageUrl: "https://img/b-1.jpg" },
+        // listing-c has no images.
+      ]);
+      const mockImagesWhere = vi
+        .fn()
+        .mockReturnValue({ orderBy: mockImagesOrderBy });
+      const mockImagesFrom = vi
+        .fn()
+        .mockReturnValue({ where: mockImagesWhere });
+
+      vi.mocked(db.select).mockImplementation(() => {
+        if ((db.select as any).mock.calls.length === 1) {
+          return { from: mockFromCount } as any;
+        }
+        return { from: mockImagesFrom } as any;
+      });
+      vi.mocked(db.selectDistinct).mockReturnValue({
+        from: mockFrom,
+      } as any);
+
+      // Act
+      const result = await listingDAL.searchListings(
+        {},
+        { page: 1, limit: 12 },
+        "user-123",
+        ["community-123"],
+        false,
+      );
+
+      // Assert — one image query for the whole page, not one per listing.
+      expect(db.select).toHaveBeenCalledTimes(2); // count + images
+      expect(mockImagesFrom).toHaveBeenCalledTimes(1);
+      const dialect = new PgDialect();
+      const whereSql = dialect.sqlToQuery(mockImagesWhere.mock.calls[0][0]).sql;
+      expect(whereSql).toContain('"listing_images"."listing_id" in');
+      // No `orderIndex = 0` match — that loses thumbnails after a delete.
+      expect(whereSql).not.toContain("order_index");
+      expect(
+        dialect.sqlToQuery(mockImagesOrderBy.mock.calls[0][0]).sql,
+      ).toContain('"listing_images"."order_index" asc');
+
+      const thumbnails = Object.fromEntries(
+        result.data.map((l) => [l.id, l.firstImageUrl]),
+      );
+      expect(thumbnails).toEqual({
+        "listing-a": "https://img/a-1.jpg",
+        "listing-b": "https://img/b-0.jpg",
+        "listing-c": null,
+      });
+    });
+
+    // PRIV-02: an exact distance to the owner's home let any member
+    // trilaterate it by moving their own address. The SQL measures to the
+    // owner's snapped grid cell and the result is bucketed to 0.5 mi.
+    it("measures distance to the owner's snapped cell and buckets it", async () => {
+      // A viewer id no other test uses, so the DAL's address cache is cold.
+      vi.mocked(db.query.userAddresses.findFirst).mockResolvedValue({
+        latitude: 37.7749,
+        longitude: -122.4194,
+      } as any);
+
+      const row = (id: string, calculatedDistance: number | null) => ({
+        listing: { ...mockListing, id },
+        category: { id: "category-1", name: "Tools", icon: null },
+        owner: { id: "owner-1", firstName: "Alice", lastName: "Doe" },
+        calculatedDistance,
+      });
+      const { mockFromCount } = buildCountChain(3);
+      const { mockFrom } = buildDataChain([
+        row("near", 0.03),
+        row("mid", 2.3001),
+        row("no-owner-address", null),
+      ]);
+      vi.mocked(db.select).mockImplementation(() => {
+        if ((db.select as any).mock.calls.length === 1) {
+          return { from: mockFromCount } as any;
+        }
+        return {
+          from: vi.fn().mockReturnValue({
+            where: () => ({ orderBy: vi.fn().mockResolvedValue([]) }),
+          }),
+        } as any;
+      });
+      vi.mocked(db.selectDistinct).mockReturnValue({ from: mockFrom } as any);
+
+      const result = await listingDAL.searchListings(
+        { sortBy: "distance" },
+        { page: 1, limit: 12 },
+        "viewer-priv-02",
+        ["community-123"],
+        false,
+      );
+
+      expect(result.data.map((l) => [l.id, l.distanceMiles])).toEqual([
+        ["near", 0.5],
+        ["mid", 2.5],
+        ["no-owner-address", undefined],
+      ]);
+
+      const fields = vi.mocked(db.selectDistinct).mock.calls[0][0] as any;
+      const { sql: distanceSql, params } = new PgDialect().sqlToQuery(
+        fields.calculatedDistance.sql,
+      );
+      // The owner's raw point never reaches ST_Distance…
+      expect(distanceSql).not.toMatch(
+        /ST_Point\("user_addresses"\."longitude"::float, "user_addresses"\."latitude"::float\)/,
+      );
+      // …only its grid cell's center does.
+      expect(distanceSql).toContain(
+        'floor("user_addresses"."longitude"::float /',
+      );
+      expect(distanceSql).toContain(
+        'floor("user_addresses"."latitude"::float /',
+      );
+      expect(params).toContain(PRIVACY_GRID_DEGREES);
+      expect(params).toContain(PRIVACY_GRID_DEGREES / 2);
+      // The viewer's own point stays exact.
+      expect(params).toEqual(expect.arrayContaining([-122.4194, 37.7749]));
+    });
+
+    // SETTINGS-004: listings live in the owner's primary community, which
+    // can't be hidden, so the community_visibility join pinned to the
+    // listing's community always passes. The owner's flag for the VIEWER's
+    // home community must be checked too, in the page and the count.
+    it("drops listings whose owner hid the viewer's home community", async () => {
+      vi.mocked(db.query.userAddresses.findFirst).mockResolvedValue(
+        null as any,
+      );
+      const { mockFromCount, mockWhereCount } = buildCountChain(0);
+      const { mockFrom, mockWhere } = buildDataChain([]);
+      vi.mocked(db.select).mockImplementation(() => {
+        if ((db.select as any).mock.calls.length === 1) {
+          return { from: mockFromCount } as any;
+        }
+        return {
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockResolvedValue([]),
+          }),
+        } as any;
+      });
+      vi.mocked(db.selectDistinct).mockReturnValue({ from: mockFrom } as any);
+
+      await listingDAL.searchListings(
+        {},
+        { page: 1, limit: 12 },
+        "viewer-b",
+        ["community-123"],
+        false,
+      );
+
+      const dialect = new PgDialect();
+      const normalize = (text: string) =>
+        text.replace(/\$\d+/g, "$?").replace(/\s+/g, " ");
+      const expected = normalize(
+        dialect.sqlToQuery(
+          ownerVisibleToViewerHome(listings.ownerId, "viewer-b"),
+        ).sql,
+      );
+      for (const where of [mockWhereCount, mockWhere]) {
+        const { sql, params } = dialect.sqlToQuery(where.mock.calls[0][0]);
+        expect(normalize(sql)).toContain(expected);
+        expect(params).toContain("viewer-b");
+      }
     });
 
     it("should validate pagination parameters", async () => {
@@ -740,7 +1115,13 @@ describe("ListingDAL", () => {
       vi.mocked(db.query.blindReviews.findMany).mockResolvedValue([]);
 
       // Mock image query - batched select().from().where() resolving to []
-      const mockImageWhere = vi.fn().mockResolvedValue([]);
+      // The first-image lookup now sorts by orderIndex ascending (it used to
+      // match `= 0`), so the double must support `.where().orderBy()` as well
+      // as a directly-awaited `.where()`.
+      const mockImageWhere = vi.fn().mockReturnValue({
+        orderBy: vi.fn().mockResolvedValue([]),
+        then: (resolve: (value: any) => void) => resolve([]),
+      });
       const mockImageFrom = vi.fn().mockReturnValue({
         where: mockImageWhere,
       });
@@ -785,6 +1166,7 @@ describe("ListingDAL", () => {
       const mockImageLimit = vi.fn().mockResolvedValue([]);
       const mockImageWhere = vi.fn().mockReturnValue({
         limit: mockImageLimit,
+        orderBy: vi.fn().mockReturnValue({ limit: mockImageLimit }),
       });
       const mockImageFrom = vi.fn().mockReturnValue({
         where: mockImageWhere,
@@ -811,6 +1193,36 @@ describe("ListingDAL", () => {
       // getUserListings returns UserListing[] directly
       expect(Array.isArray(result)).toBe(true);
       expect(result).toEqual([]);
+    });
+  });
+
+  // PERF-01: the activity feed used getUserListings (every listing, plus
+  // every image and rating) and kept the newest 10.
+  describe("getUserListingsForFeed", () => {
+    it("selects id/name/updatedAt, newest updated first, capped at limit", async () => {
+      const rows = [
+        { id: "l-1", name: "Ladder", updatedAt: new Date("2026-09-20") },
+      ];
+      const mockLimit = vi.fn().mockResolvedValue(rows);
+      const mockOrderBy = vi.fn().mockReturnValue({ limit: mockLimit });
+      const mockWhere = vi.fn().mockReturnValue({ orderBy: mockOrderBy });
+      const mockFrom = vi.fn().mockReturnValue({ where: mockWhere });
+      vi.mocked(db.select).mockReturnValue({ from: mockFrom } as any);
+
+      const result = await listingDAL.getUserListingsForFeed("owner-1", 10);
+
+      expect(result).toEqual(rows);
+      expect(
+        Object.keys(vi.mocked(db.select).mock.calls[0][0] as object),
+      ).toEqual(["id", "name", "updatedAt"]);
+      const dialect = new PgDialect();
+      expect(dialect.sqlToQuery(mockWhere.mock.calls[0][0]).sql).toContain(
+        '"listings"."owner_id" = $1',
+      );
+      expect(dialect.sqlToQuery(mockOrderBy.mock.calls[0][0]).sql).toContain(
+        '"listings"."updated_at" desc',
+      );
+      expect(mockLimit).toHaveBeenCalledWith(10);
     });
   });
 
@@ -1351,7 +1763,13 @@ describe("ListingDAL", () => {
       vi.mocked(db.query.blindReviews.findMany).mockResolvedValue([]);
 
       // Mock the images query (batched select().from().where())
-      const mockImageWhere = vi.fn().mockResolvedValue([]);
+      // The first-image lookup now sorts by orderIndex ascending (it used to
+      // match `= 0`), so the double must support `.where().orderBy()` as well
+      // as a directly-awaited `.where()`.
+      const mockImageWhere = vi.fn().mockReturnValue({
+        orderBy: vi.fn().mockResolvedValue([]),
+        then: (resolve: (value: any) => void) => resolve([]),
+      });
       const mockImageFrom = vi.fn().mockReturnValue({
         where: mockImageWhere,
       });
@@ -1409,7 +1827,13 @@ describe("ListingDAL", () => {
       vi.mocked(db.query.blindReviews.findMany).mockResolvedValue([]);
 
       // Mock the images query (batched select().from().where())
-      const mockImageWhere = vi.fn().mockResolvedValue([]);
+      // The first-image lookup now sorts by orderIndex ascending (it used to
+      // match `= 0`), so the double must support `.where().orderBy()` as well
+      // as a directly-awaited `.where()`.
+      const mockImageWhere = vi.fn().mockReturnValue({
+        orderBy: vi.fn().mockResolvedValue([]),
+        then: (resolve: (value: any) => void) => resolve([]),
+      });
       const mockImageFrom = vi.fn().mockReturnValue({
         where: mockImageWhere,
       });
@@ -1549,6 +1973,54 @@ describe("ListingDAL", () => {
       const result = await listingDAL.getRecentListingsNearUser(userId, 5);
 
       expect(result).toEqual([]);
+    });
+  });
+
+  describe("first-image lookup (regression: deleted first image)", () => {
+    // Images are inserted at `max(orderIndex) + 1` (so 0,1,2…) and
+    // `DELETE /api/listings/[id]/images/[imageId]` removes the row WITHOUT
+    // reindexing the survivors. A listing whose first image was deleted is left
+    // with indexes 1,2,… — and the old `eq(orderIndex, 0)` lookup found nothing,
+    // so it rendered with no thumbnail in the web explore grid and the mobile
+    // feed despite still having images. Reported from the device 2026-08-19.
+    it("selects the lowest order index rather than requiring index 0", async () => {
+      const orderByCalls: unknown[] = [];
+      const whereCalls: unknown[] = [];
+
+      vi.mocked(db.select).mockImplementation((() => ({
+        from: () => ({
+          where: (...args: unknown[]) => {
+            whereCalls.push(args);
+            return {
+              orderBy: (...orderArgs: unknown[]) => {
+                orderByCalls.push(orderArgs);
+                return Promise.resolve([
+                  {
+                    listingId: "listing-a",
+                    imageUrl: "https://cdn/second.jpg",
+                  },
+                ]);
+              },
+              then: (resolve: (v: unknown[]) => unknown) => resolve([]),
+            };
+          },
+        }),
+      })) as any);
+      vi.mocked(db.query.blindReviews.findMany).mockResolvedValue([] as any);
+
+      const [enriched] = await (
+        listingDAL as any
+      )._enrichListingsWithRatingsAndImages([
+        { ...mockListing, id: "listing-a" },
+      ]);
+
+      // The surviving image (orderIndex 1) is used…
+      expect(enriched.firstImageUrl).toBe("https://cdn/second.jpg");
+      // …because the query sorts instead of pinning the index. (Drizzle's
+      // condition objects are circular, so assert on the call shape, not their
+      // serialized contents.)
+      expect(orderByCalls.length).toBe(1);
+      expect(whereCalls.length).toBe(1);
     });
   });
 
@@ -1717,8 +2189,10 @@ describe("ListingDAL", () => {
               });
               // Thenable so `await db.select(...).from().where()` resolves
               // to the batched rows, while `.limit(1)` still works for the
-              // old N+1 code path.
-              return {
+              // old N+1 code path. `.orderBy()` supports the current code,
+              // which sorts by orderIndex ascending instead of matching `= 0`
+              // (image deletion doesn't reindex, so `= 0` can be absent).
+              const batched = {
                 then: (
                   resolve: (v: typeof batchedRows) => unknown,
                   reject?: (e: unknown) => unknown,
@@ -1728,6 +2202,7 @@ describe("ListingDAL", () => {
                   return Promise.resolve(firstImageByListing[listing.id] ?? []);
                 },
               };
+              return { ...batched, orderBy: () => batched };
             },
           }),
         } as any;

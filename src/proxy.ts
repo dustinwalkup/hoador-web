@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser } from "@/features/auth/utils/session";
 import { getAdminUser } from "@/features/auth/utils/admin-session";
+import { isAppVersionBelowMinimum } from "@/lib/api/min-app-version";
 
 // Define protected route patterns
 const PROTECTED_ROUTES = [
@@ -8,10 +9,6 @@ const PROTECTED_ROUTES = [
   "/onboarding",
   "/community-select",
   "/join-code",
-  "/api/garage",
-  "/api/listings",
-  "/api/rentals",
-  "/api/messages",
 ];
 
 // Define admin routes that require admin privileges
@@ -34,24 +31,52 @@ const VERIFICATION_CALLBACK_ROUTES = [
   "/signup/google/legal-acceptance",
 ];
 
-// Define public API routes that should not be protected
-const PUBLIC_API_ROUTES = [
-  "/api/auth",
-  "/api/test-serp",
-  "/api/test-upload",
-  "/api/profile",
-];
-
 // Define static file extensions and Next.js internal paths to skip
 const SKIP_MIDDLEWARE_PATHS = [
   "/_next",
   "/favicon.ico",
   "/robots.txt",
   "/sitemap.xml",
+  // Apple association files must be publicly reachable without any auth
+  // redirect (AASA for universal links + the Sign in with Apple domain-
+  // association file). The `includes(".")` heuristic below already skips these,
+  // but list the prefix explicitly so the public contract is intentional.
+  "/.well-known",
 ];
 
-// Pages that are always accessible (no auth required; funnel users are not redirected away)
-const PUBLIC_PAGE_ROUTES = ["/support", "/help", "/how-it-works"];
+// Pages that are always accessible (no auth required; funnel users are not redirected away).
+// /legal/* redirects to the current legal documents, which a user mid-signup
+// must be able to read before accepting them.
+const PUBLIC_PAGE_ROUTES = ["/support", "/help", "/how-it-works", "/legal"];
+
+/**
+ * Refuse an unauthenticated request to a protected PAGE by redirecting to
+ * /login. API routes never reach here (see the /api/* skip in proxyAuth) —
+ * they self-authenticate via requireAuthResponse /
+ * getAuthenticatedUserResponse (route-helpers.ts) and return their own 401.
+ */
+function refuseUnauthenticated(request: NextRequest) {
+  return NextResponse.redirect(createRedirectUrl(request));
+}
+
+const APP_UPDATE_REQUIRED_BODY = {
+  error: "Please update the app to continue.",
+  code: "APP_UPDATE_REQUIRED",
+} as const;
+
+/**
+ * ARCH-06 kill switch. Gates every /api/* request, including auth, so a
+ * too-old binary can't even sign in. Fails open when MIN_APP_VERSION is unset
+ * or the caller sends no x-app-version header (web never does).
+ */
+function checkMinAppVersion(request: NextRequest): NextResponse | null {
+  const minVersion = process.env.MIN_APP_VERSION;
+  if (!minVersion) return null;
+  const appVersion = request.headers.get("x-app-version");
+  if (!appVersion) return null;
+  if (!isAppVersionBelowMinimum(appVersion, minVersion)) return null;
+  return NextResponse.json(APP_UPDATE_REQUIRED_BODY, { status: 426 });
+}
 
 /**
  * Check if a path matches any of the protected route patterns
@@ -68,14 +93,7 @@ function isAdminRoute(pathname: string): boolean {
 }
 
 /**
- * Check if a path is a public API route that should not be protected
- */
-function isPublicApiRoute(pathname: string): boolean {
-  return PUBLIC_API_ROUTES.some((route) => pathname.startsWith(route));
-}
-
-/**
- * Check if path is a public page (support, help, how-it-works) that anyone can access
+ * Check if path is a public page (support, help, how-it-works, legal) that anyone can access
  */
 function isPublicPageRoute(pathname: string): boolean {
   return PUBLIC_PAGE_ROUTES.some(
@@ -161,8 +179,14 @@ async function proxyAuth(request: NextRequest): Promise<NextResponse> {
     return NextResponse.next();
   }
 
-  // Skip middleware for public API routes
-  if (isPublicApiRoute(pathname)) {
+  // /api/* gets only the version gate here (ARCH-06). Auth is the route's job
+  // (PERF-03): every route self-authenticates (route-helpers.ts) and returns
+  // its own 401/403, so resolving the session here too duplicated it on every
+  // API call. The one route with no handler-level check,
+  // GET /api/listings/categories, returns only public category metadata.
+  if (pathname.startsWith("/api/")) {
+    const versionGateResponse = checkMinAppVersion(request);
+    if (versionGateResponse) return versionGateResponse;
     return NextResponse.next();
   }
 
@@ -234,9 +258,6 @@ async function proxyAuth(request: NextRequest): Promise<NextResponse> {
       // layout is source of truth when proxy may run in Edge with different DB/session.
       if (user.status === "email_verified") {
         if (pathname.startsWith("/dashboard")) return NextResponse.next();
-        // API routes self-authenticate — never redirect a fetch() to an HTML
-        // page (e.g. the /community-select dropdown fetching /api/communities).
-        if (pathname.startsWith("/api/")) return NextResponse.next();
         // Allow both /community-select (canonical) and /join-code (legacy)
         // for email_verified users — R1.5 keeps the legacy invite-code flow live.
         if (pathname === "/community-select" || pathname === "/join-code") {
@@ -249,8 +270,6 @@ async function proxyAuth(request: NextRequest): Promise<NextResponse> {
       // Handle incomplete_profile users (same: allow /dashboard for layout redirect).
       if (user.status === "incomplete_profile") {
         if (pathname.startsWith("/dashboard")) return NextResponse.next();
-        // API routes self-authenticate; don't redirect fetch() calls to HTML.
-        if (pathname.startsWith("/api/")) return NextResponse.next();
         if (pathname !== "/onboarding") {
           const onboardingUrl = new URL("/onboarding", request.url);
           return NextResponse.redirect(onboardingUrl);
@@ -280,15 +299,11 @@ async function proxyAuth(request: NextRequest): Promise<NextResponse> {
       return NextResponse.next();
     }
 
-    // Redirect to login for protected routes
-    const redirectUrl = createRedirectUrl(request);
-    return NextResponse.redirect(redirectUrl);
+    return refuseUnauthenticated(request);
   } catch (error) {
     console.error("❌ MIDDLEWARE AUTHENTICATION ERROR:", error);
-    // For protected routes, redirect to login on error
     if (isProtectedRoute(pathname)) {
-      const redirectUrl = createRedirectUrl(request);
-      return NextResponse.redirect(redirectUrl);
+      return refuseUnauthenticated(request);
     }
     return NextResponse.next();
   }

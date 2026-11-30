@@ -1,4 +1,19 @@
-import { and, count, desc, eq, lt, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
 import {
@@ -8,10 +23,16 @@ import {
   type ServiceBooking,
 } from "@/db/schemas/services.schema";
 import { user } from "@/db/schemas/user.schema";
+import { serviceBookingStatusEnum } from "@/db/schemas/_enums";
 import { conversations } from "@/db/schemas/messages.schema";
+import { blindReviews } from "@/db/schemas/blind-reviews.schema";
+import { REVIEW_WINDOW_DAYS } from "@/features/reviews/constants";
+import { serviceRequestDeadline } from "@/features/services/lib/request-deadline";
+import { marketDayKey } from "@/lib/wall-clock-zone";
 
 import { BaseDAL } from "./base";
 import { NotFoundError } from "./errors";
+import { conversationBetween } from "./conversation-pair";
 
 /** Insert payload for a new booking (no id / timestamps). */
 export type CreateBookingData = Omit<
@@ -51,11 +72,20 @@ export type ServiceBookingWithDetails = ServiceBooking & {
   conversationId: string | null;
 };
 
-/** Booking row for dashboard lists with listing title and counterparty summary. */
+/**
+ * Booking row for dashboard lists with listing title and counterparty summary.
+ * The counterparty has no `email` (PRIV-04): a list of everyone you've booked
+ * with is not a reason to hand out their addresses.
+ */
 export type ServiceBookingDashboardRow = ServiceBooking & {
   listingTitle: string;
-  counterparty: ServiceBookingUserInfo;
+  counterparty: Omit<ServiceBookingUserInfo, "email">;
 };
+
+export interface DashboardBookingsOptions {
+  /** Newest-first row cap; omitted, every row is returned. */
+  limit?: number;
+}
 
 const bookingRequester = alias(user, "service_booking_requester");
 const bookingProvider = alias(user, "service_booking_provider");
@@ -63,6 +93,44 @@ const bookingProvider = alias(user, "service_booking_provider");
 /**
  * Data access for HOA service bookings.
  */
+/**
+ * One service booking on the unified Schedule (mobile Req 2.8), in the role the
+ * current user holds. Unlike rentals these carry a real time of day, so
+ * `proposedTime` survives to the client.
+ *
+ * `proposedDate` is a pg `date` and `proposedTime` a `varchar` — **neither
+ * carries a timezone**. They are returned as the raw strings the DB holds and
+ * must never be coerced to a `Date` here: doing so would stamp the server's zone
+ * onto a wall-clock value (mobile D19 / Req 2.8.5).
+ *
+ * Deliberately narrow: no Stripe identifiers, no counterparty email — the fat
+ * dashboard row (`findByRequesterForDashboard`) carries all three.
+ */
+/** The pg `service_booking_status` union, so a status filter stays exhaustive. */
+export type ServiceBookingStatusValue =
+  (typeof serviceBookingStatusEnum.enumValues)[number];
+
+export interface ScheduleServiceBookingRow {
+  id: string;
+  listingTitle: string;
+  /** `YYYY-MM-DD`, wall clock. */
+  proposedDate: string;
+  /** `HH:MM`, wall clock. */
+  proposedTime: string;
+  /** Nullable in the schema — a booking may have no known duration. */
+  hours: string | null;
+  status: string;
+  expiresAt: Date;
+  role: "client" | "provider";
+  counterpartyName: string;
+  /**
+   * Set only by `getReviewableBookings` (P-E13-1): the booking is completed, the
+   * 7-day blind-review window is still open, and THIS user has not submitted.
+   * Not a status — see `REVIEW_ACTION_LABEL` in `build-schedule.ts`.
+   */
+  reviewPending?: boolean;
+}
+
 export class ServiceBookingDAL extends BaseDAL {
   /**
    * Inserts a new booking row.
@@ -109,13 +177,118 @@ export class ServiceBookingDAL extends BaseDAL {
   }
 
   /**
-   * Returns pending service bookings whose expiresAt has passed.
-   * Drives the /api/cron/expire-pending-bookings job; uses the partial
-   * index `sb_pending_expires_at_idx`.
+   * Compare-and-swap update: applies `updates` only when the booking is
+   * still in `expectedStatus`. With `blockWhilePaymentProcessing`, also
+   * refuses while an accept-charge claim holds paymentStatus="processing"
+   * (see ServiceBookingService.acceptBooking). Returns null when the guard
+   * fails — caller decides how to surface the conflict.
+   */
+  async updateIfStatus(
+    bookingId: string,
+    expectedStatus: ServiceBooking["status"],
+    updates: Partial<Omit<ServiceBooking, "id" | "createdAt">>,
+    opts: { blockWhilePaymentProcessing?: boolean } = {},
+  ): Promise<ServiceBooking | null> {
+    try {
+      const conditions = [
+        eq(serviceBookings.id, bookingId),
+        eq(serviceBookings.status, expectedStatus),
+      ];
+      if (opts.blockWhilePaymentProcessing) {
+        conditions.push(
+          or(
+            isNull(serviceBookings.paymentStatus),
+            ne(serviceBookings.paymentStatus, "processing"),
+          )!,
+        );
+      }
+      const [row] = await this.db
+        .update(serviceBookings)
+        .set({ ...updates, updatedAt: new Date() })
+        .where(and(...conditions))
+        .returning();
+      return row ?? null;
+    } catch (error) {
+      this.handleError(error, "ServiceBookingDAL.updateIfStatus");
+    }
+  }
+
+  /**
+   * Bookings an accept call claimed (`paymentStatus = 'processing'`) more than
+   * `thresholdMinutes` ago and never released: charged and then failed to
+   * persist, or failed mid-charge. Drives the detect-stale-charge-claims cron.
+   */
+  async findStaleProcessingBookings(
+    thresholdMinutes: number,
+  ): Promise<Array<{ id: string; status: string; updatedAt: Date }>> {
+    try {
+      const cutoff = new Date(Date.now() - thresholdMinutes * 60 * 1000);
+      return await this.db
+        .select({
+          id: serviceBookings.id,
+          status: serviceBookings.status,
+          updatedAt: serviceBookings.updatedAt,
+        })
+        .from(serviceBookings)
+        .where(
+          and(
+            eq(serviceBookings.paymentStatus, "processing"),
+            lte(serviceBookings.updatedAt, cutoff),
+          ),
+        );
+    } catch (error) {
+      this.handleError(error, "ServiceBookingDAL.findStaleProcessingBookings");
+    }
+  }
+
+  /**
+   * Atomically claim a booking for payment processing.
+   * Sets paymentStatus -> "processing" only when the booking is still
+   * acceptable (status pending|payment_failed) and no other accept call
+   * holds the claim (paymentStatus null|failed).
+   * The requester must also still be an active, non-deleted account, checked
+   * in the same statement so a deletion cannot land between check and claim
+   * (BIZ-07).
+   * Returns false when another call already claimed it or the charge
+   * already succeeded.
+   */
+  async claimForAcceptance(bookingId: string): Promise<boolean> {
+    try {
+      const result = await this.db
+        .update(serviceBookings)
+        .set({ paymentStatus: "processing", updatedAt: new Date() })
+        .where(
+          and(
+            eq(serviceBookings.id, bookingId),
+            inArray(serviceBookings.status, ["pending", "payment_failed"]),
+            or(
+              isNull(serviceBookings.paymentStatus),
+              eq(serviceBookings.paymentStatus, "failed"),
+            ),
+            sql`EXISTS (
+              SELECT 1 FROM ${user} u
+              WHERE u.id = ${serviceBookings.requesterId}
+                AND u.anonymized_at IS NULL
+                AND u.status = 'active'
+            )`,
+          ),
+        )
+        .returning({ id: serviceBookings.id });
+      return result.length > 0;
+    } catch (error) {
+      this.handleError(error, "ServiceBookingDAL.claimForAcceptance");
+    }
+  }
+
+  /**
+   * Returns unanswered (`pending`) and card-failed (`payment_failed`) service
+   * bookings whose expiresAt has passed. Drives the
+   * /api/cron/expire-pending-bookings job.
    */
   async findPendingExpired(now: Date): Promise<
     Array<{
       id: string;
+      status: ServiceBooking["status"];
       requesterId: string;
       providerId: string;
       listingId: string;
@@ -126,10 +299,14 @@ export class ServiceBookingDAL extends BaseDAL {
       const rows = await this.db
         .select({
           id: serviceBookings.id,
+          status: serviceBookings.status,
           requesterId: serviceBookings.requesterId,
           providerId: serviceBookings.providerId,
           listingId: serviceBookings.listingId,
           listingTitle: serviceListings.title,
+          proposedDate: serviceBookings.proposedDate,
+          proposedTime: serviceBookings.proposedTime,
+          expiresAt: serviceBookings.expiresAt,
         })
         .from(serviceBookings)
         .innerJoin(
@@ -138,11 +315,29 @@ export class ServiceBookingDAL extends BaseDAL {
         )
         .where(
           and(
-            eq(serviceBookings.status, "pending"),
-            lt(serviceBookings.expiresAt, now),
+            inArray(serviceBookings.status, ["pending", "payment_failed"]),
+            // Candidates: past the 72 hours, or booked for a day no later
+            // than the market's today. The scheduled-start half of the
+            // response deadline is a Central wall clock, so it is decided
+            // below in code, not in SQL (Flow 6).
+            or(
+              lt(serviceBookings.expiresAt, now),
+              lte(serviceBookings.proposedDate, marketDayKey(now)),
+            ),
+            // See markExpired: an allowlist, so a charge in flight or taken
+            // is never expired.
+            or(
+              isNull(serviceBookings.paymentStatus),
+              eq(serviceBookings.paymentStatus, "failed"),
+            ),
           ),
         );
-      return rows;
+      // Past the response deadline: the 72 hours, or the scheduled Central
+      // start if that comes first (accept is refused after it). This catches
+      // rows created before `expires_at` was cut short at creation.
+      return rows.filter(
+        (row) => serviceRequestDeadline(row.expiresAt, row) < now,
+      );
     } catch (error) {
       this.handleError(error, "ServiceBookingDAL.findPendingExpired");
     }
@@ -151,9 +346,15 @@ export class ServiceBookingDAL extends BaseDAL {
   /**
    * Atomically transitions a service booking to `cancelled` with
    * cancellationReason='expired_no_acceptance'. The WHERE clause guards
-   * against double-expiry under concurrent cron ticks.
+   * against double-expiry under concurrent cron ticks. It takes `pending`
+   * and `payment_failed` rows (BIZ-09: otherwise a failed card strands the
+   * booking forever), but only when `paymentStatus` is null or `failed`. A
+   * `processing` or `succeeded` booking is mid-charge, or was charged and
+   * then failed to persist; expiring it would cancel a paid booking with no
+   * refund. Keep this an allowlist: `ne(processing)` would let `succeeded`
+   * through.
    *
-   * @returns `true` if a row was updated, `false` if the row was no longer pending.
+   * @returns `true` if a row was updated, `false` if it no longer qualified.
    */
   async markExpired(bookingId: string): Promise<boolean> {
     try {
@@ -168,7 +369,11 @@ export class ServiceBookingDAL extends BaseDAL {
         .where(
           and(
             eq(serviceBookings.id, bookingId),
-            eq(serviceBookings.status, "pending"),
+            inArray(serviceBookings.status, ["pending", "payment_failed"]),
+            or(
+              isNull(serviceBookings.paymentStatus),
+              eq(serviceBookings.paymentStatus, "failed"),
+            ),
           ),
         )
         .returning({ id: serviceBookings.id });
@@ -218,15 +423,9 @@ export class ServiceBookingDAL extends BaseDAL {
         )
         .leftJoin(
           conversations,
-          and(
-            eq(
-              conversations.user1Id,
-              sql`LEAST(${serviceBookings.requesterId}, ${serviceBookings.providerId})`,
-            ),
-            eq(
-              conversations.user2Id,
-              sql`GREATEST(${serviceBookings.requesterId}, ${serviceBookings.providerId})`,
-            ),
+          conversationBetween(
+            serviceBookings.requesterId,
+            serviceBookings.providerId,
           ),
         )
         .where(eq(serviceBookings.id, bookingId))
@@ -372,11 +571,245 @@ export class ServiceBookingDAL extends BaseDAL {
   /**
    * Bookings where the user is the requester, with listing title and provider as counterparty.
    */
+  /**
+   * Every service booking scheduled within [from, to] in which the user is the
+   * requester or the provider, for the unified Schedule projection (Req 2.8.1).
+   *
+   * A booking is a single dated appointment, so this is plain containment rather
+   * than the interval overlap rentals need. `proposedDate` is a `date` column, so
+   * the bounds are compared as `YYYY-MM-DD` strings — no `Date` is constructed,
+   * which is what keeps the server's timezone out of a wall-clock value.
+   *
+   * Two queries rather than one `or(requester, provider)`: each side needs a
+   * different user join to name the counterparty.
+   */
+  async getScheduleBookings(
+    userId: string,
+    fromDay: string,
+    toDay: string,
+  ): Promise<ScheduleServiceBookingRow[]> {
+    try {
+      const withinRange = and(
+        gte(serviceBookings.proposedDate, fromDay),
+        lte(serviceBookings.proposedDate, toDay),
+      );
+
+      const selection = {
+        id: serviceBookings.id,
+        listingTitle: serviceListings.title,
+        proposedDate: serviceBookings.proposedDate,
+        proposedTime: serviceBookings.proposedTime,
+        hours: serviceBookings.hours,
+        status: serviceBookings.status,
+        expiresAt: serviceBookings.expiresAt,
+      };
+
+      const asClient = await this.db
+        .select({
+          ...selection,
+          counterpartyName: sql<string>`CONCAT(${bookingProvider.firstName}, ' ', ${bookingProvider.lastName})`,
+        })
+        .from(serviceBookings)
+        .innerJoin(
+          serviceListings,
+          eq(serviceBookings.listingId, serviceListings.id),
+        )
+        .innerJoin(
+          bookingProvider,
+          eq(serviceBookings.providerId, bookingProvider.id),
+        )
+        .where(and(eq(serviceBookings.requesterId, userId), withinRange));
+
+      const asProvider = await this.db
+        .select({
+          ...selection,
+          counterpartyName: sql<string>`CONCAT(${bookingRequester.firstName}, ' ', ${bookingRequester.lastName})`,
+        })
+        .from(serviceBookings)
+        .innerJoin(
+          serviceListings,
+          eq(serviceBookings.listingId, serviceListings.id),
+        )
+        .innerJoin(
+          bookingRequester,
+          eq(serviceBookings.requesterId, bookingRequester.id),
+        )
+        .where(and(eq(serviceBookings.providerId, userId), withinRange));
+
+      return [
+        ...asClient.map((b) => ({ ...b, role: "client" as const })),
+        ...asProvider.map((b) => ({ ...b, role: "provider" as const })),
+      ];
+    } catch (error) {
+      this.handleError(error, "getScheduleBookings");
+    }
+  }
+
+  /**
+   * Bookings in the given statuses, in either role, **with no date bound** — the
+   * service half of Schedule's "needs your attention" (mobile Req 5.6.1). See
+   * `RentalDAL.getActionableRentals` for why this is not range-scoped.
+   */
+  async getActionableBookings(
+    userId: string,
+    statuses: readonly ServiceBookingStatusValue[],
+  ): Promise<ScheduleServiceBookingRow[]> {
+    try {
+      if (statuses.length === 0) return [];
+      const inStatus = inArray(serviceBookings.status, [...statuses]);
+
+      const selection = {
+        id: serviceBookings.id,
+        listingTitle: serviceListings.title,
+        proposedDate: serviceBookings.proposedDate,
+        proposedTime: serviceBookings.proposedTime,
+        hours: serviceBookings.hours,
+        status: serviceBookings.status,
+        expiresAt: serviceBookings.expiresAt,
+      };
+
+      const asClient = await this.db
+        .select({
+          ...selection,
+          counterpartyName: sql<string>`CONCAT(${bookingProvider.firstName}, ' ', ${bookingProvider.lastName})`,
+        })
+        .from(serviceBookings)
+        .innerJoin(
+          serviceListings,
+          eq(serviceBookings.listingId, serviceListings.id),
+        )
+        .innerJoin(
+          bookingProvider,
+          eq(serviceBookings.providerId, bookingProvider.id),
+        )
+        .where(and(eq(serviceBookings.requesterId, userId), inStatus));
+
+      const asProvider = await this.db
+        .select({
+          ...selection,
+          counterpartyName: sql<string>`CONCAT(${bookingRequester.firstName}, ' ', ${bookingRequester.lastName})`,
+        })
+        .from(serviceBookings)
+        .innerJoin(
+          serviceListings,
+          eq(serviceBookings.listingId, serviceListings.id),
+        )
+        .innerJoin(
+          bookingRequester,
+          eq(serviceBookings.requesterId, bookingRequester.id),
+        )
+        .where(and(eq(serviceBookings.providerId, userId), inStatus));
+
+      return [
+        ...asClient.map((b) => ({ ...b, role: "client" as const })),
+        ...asProvider.map((b) => ({ ...b, role: "provider" as const })),
+      ];
+    } catch (error) {
+      this.handleError(error, "getActionableBookings");
+    }
+  }
+
+  /**
+   * Completed service bookings this user still owes a review on (P-E13-1).
+   *
+   * The service-side twin of `rentalDAL.getReviewableRentals`. Simpler in one
+   * way — a booking has one id across its whole lifecycle, so the NOT EXISTS
+   * keys on the same id the schedule event carries — and identical in the rest:
+   * `completed` **with** a `completed_at` (the reviews service refuses a booking
+   * without one), inside the 7-day window, and unreviewed *by this user*.
+   */
+  async getReviewableBookings(
+    userId: string,
+  ): Promise<ScheduleServiceBookingRow[]> {
+    try {
+      const selection = {
+        id: serviceBookings.id,
+        listingTitle: serviceListings.title,
+        proposedDate: serviceBookings.proposedDate,
+        proposedTime: serviceBookings.proposedTime,
+        hours: serviceBookings.hours,
+        status: serviceBookings.status,
+        expiresAt: serviceBookings.expiresAt,
+      };
+
+      const base = and(
+        eq(serviceBookings.status, "completed"),
+        isNotNull(serviceBookings.completedAt),
+        sql`now() <= ${serviceBookings.completedAt} + make_interval(days => ${REVIEW_WINDOW_DAYS})`,
+        notExists(
+          this.db
+            .select({ one: sql`1` })
+            .from(blindReviews)
+            .where(
+              and(
+                eq(blindReviews.serviceBookingId, serviceBookings.id),
+                eq(blindReviews.reviewerId, userId),
+              ),
+            ),
+        ),
+      );
+
+      const asClient = await this.db
+        .select({
+          ...selection,
+          counterpartyName: sql<string>`CONCAT(${bookingProvider.firstName}, ' ', ${bookingProvider.lastName})`,
+        })
+        .from(serviceBookings)
+        .innerJoin(
+          serviceListings,
+          eq(serviceBookings.listingId, serviceListings.id),
+        )
+        .innerJoin(
+          bookingProvider,
+          eq(serviceBookings.providerId, bookingProvider.id),
+        )
+        .where(and(eq(serviceBookings.requesterId, userId), base));
+
+      const asProvider = await this.db
+        .select({
+          ...selection,
+          counterpartyName: sql<string>`CONCAT(${bookingRequester.firstName}, ' ', ${bookingRequester.lastName})`,
+        })
+        .from(serviceBookings)
+        .innerJoin(
+          serviceListings,
+          eq(serviceBookings.listingId, serviceListings.id),
+        )
+        .innerJoin(
+          bookingRequester,
+          eq(serviceBookings.requesterId, bookingRequester.id),
+        )
+        .where(and(eq(serviceBookings.providerId, userId), base));
+
+      return [
+        ...asClient.map((b) => ({
+          ...b,
+          role: "client" as const,
+          reviewPending: true,
+        })),
+        ...asProvider.map((b) => ({
+          ...b,
+          role: "provider" as const,
+          reviewPending: true,
+        })),
+      ];
+    } catch (error) {
+      this.handleError(error, "getReviewableBookings");
+    }
+  }
+
+  /**
+   * Bookings where the user is the requester, with listing title and provider
+   * as counterparty, newest first. Unbounded unless `options.limit` is given:
+   * the bookings list page and `GET /api/services/bookings` need every row,
+   * while the dashboard only needs recent ones (PERF-01).
+   */
   async findByRequesterForDashboard(
     requesterId: string,
+    options?: DashboardBookingsOptions,
   ): Promise<ServiceBookingDashboardRow[]> {
     try {
-      const rows = await this.db
+      const query = this.db
         .select({
           booking: serviceBookings,
           listingTitle: serviceListings.title,
@@ -385,7 +818,6 @@ export class ServiceBookingDAL extends BaseDAL {
             firstName: bookingProvider.firstName,
             lastName: bookingProvider.lastName,
             profileImageUrl: bookingProvider.profileImageUrl,
-            email: bookingProvider.email,
           },
         })
         .from(serviceBookings)
@@ -399,6 +831,9 @@ export class ServiceBookingDAL extends BaseDAL {
         )
         .where(eq(serviceBookings.requesterId, requesterId))
         .orderBy(desc(serviceBookings.createdAt));
+      const rows = await (options?.limit !== undefined
+        ? query.limit(options.limit)
+        : query);
 
       return rows.map((row) => ({
         ...row.booking,
@@ -411,13 +846,16 @@ export class ServiceBookingDAL extends BaseDAL {
   }
 
   /**
-   * Bookings where the user is the provider, with listing title and requester as counterparty.
+   * Bookings where the user is the provider, with listing title and requester
+   * as counterparty, newest first. Unbounded unless `options.limit` is given
+   * (see `findByRequesterForDashboard`).
    */
   async findByProviderForDashboard(
     providerId: string,
+    options?: DashboardBookingsOptions,
   ): Promise<ServiceBookingDashboardRow[]> {
     try {
-      const rows = await this.db
+      const query = this.db
         .select({
           booking: serviceBookings,
           listingTitle: serviceListings.title,
@@ -426,7 +864,6 @@ export class ServiceBookingDAL extends BaseDAL {
             firstName: bookingRequester.firstName,
             lastName: bookingRequester.lastName,
             profileImageUrl: bookingRequester.profileImageUrl,
-            email: bookingRequester.email,
           },
         })
         .from(serviceBookings)
@@ -440,6 +877,9 @@ export class ServiceBookingDAL extends BaseDAL {
         )
         .where(eq(serviceBookings.providerId, providerId))
         .orderBy(desc(serviceBookings.createdAt));
+      const rows = await (options?.limit !== undefined
+        ? query.limit(options.limit)
+        : query);
 
       return rows.map((row) => ({
         ...row.booking,

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // --- Mocks ---
 const mockFindEligibleForPayout = vi.fn();
@@ -6,17 +6,21 @@ const mockClaimForProcessing = vi.fn();
 const mockFindScheduledDepositsNearPickup = vi.fn();
 const mockFindExpiringDeposits = vi.fn();
 const mockUpdateDepositHoldStatus = vi.fn();
+const mockClaimForDepositHold = vi.fn();
 const mockUpdateOwnerTransferStatus = vi.fn();
 const mockUpdatePayoutStatus = vi.fn();
 const mockGetByRentalId = vi.fn();
 const mockGetRentalRequestById = vi.fn();
 const mockGetRentalByRequestId = vi.fn();
+const mockUpdateRentalRequestPaymentMethod = vi.fn();
 
 vi.mock("@/dal", () => ({
   paymentLifecycleDAL: {
     findEligibleForPayout: (...args: unknown[]) =>
       mockFindEligibleForPayout(...args),
     claimForProcessing: (...args: unknown[]) => mockClaimForProcessing(...args),
+    claimForDepositHold: (...args: unknown[]) =>
+      mockClaimForDepositHold(...args),
     findScheduledDepositsNearPickup: (...args: unknown[]) =>
       mockFindScheduledDepositsNearPickup(...args),
     findExpiringDeposits: (...args: unknown[]) =>
@@ -33,6 +37,8 @@ vi.mock("@/dal", () => ({
       mockGetRentalRequestById(...args),
     getRentalByRequestId: (...args: unknown[]) =>
       mockGetRentalByRequestId(...args),
+    updateRentalRequestPaymentMethod: (...args: unknown[]) =>
+      mockUpdateRentalRequestPaymentMethod(...args),
   },
 }));
 
@@ -57,8 +63,10 @@ vi.mock("@/features/notifications/lib/ops-alerts", () => ({
   sendOpsAlert: (...args: unknown[]) => mockSendOpsAlert(...args),
 }));
 
+const mockCaptureNonCriticalError = vi.fn();
 vi.mock("@/lib/api/route-helpers", () => ({
-  captureNonCriticalError: vi.fn(),
+  captureNonCriticalError: (...args: unknown[]) =>
+    mockCaptureNonCriticalError(...args),
 }));
 
 vi.mock("@/lib/logger", () => ({
@@ -502,6 +510,85 @@ describe("PaymentLifecycleService.processPayouts", () => {
       }),
     );
   });
+
+  /**
+   * BIZ-05: a dispute "resolved" through the state route left the transfer
+   * `frozen`; the cron skipped the transfer and still marked the payout
+   * `completed`, so the owner's money silently never moved.
+   */
+  describe("a transfer that is not due (BIZ-05)", () => {
+    const rentalWithTransfer = (ownerTransferStatus: string) =>
+      createMockPayoutRental({
+        lifecycle: {
+          ...createMockPayoutRental().lifecycle,
+          ownerTransferStatus,
+        },
+      });
+
+    it.each(["frozen", "processing", "failed"])(
+      "fails a %s transfer's payout with an ops alert, never 'completed'",
+      async (status) => {
+        mockFindEligibleForPayout.mockResolvedValue([
+          rentalWithTransfer(status),
+        ]);
+
+        const result = await PaymentLifecycleService.processPayouts(20);
+
+        expect(mockUpdatePayoutStatus).toHaveBeenCalledWith(
+          "rental-1",
+          "failed",
+        );
+        expect(mockUpdatePayoutStatus).not.toHaveBeenCalledWith(
+          "rental-1",
+          "completed",
+        );
+        expect(mockSendOpsAlert).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "payout_skipped_transfer_not_pending",
+            rentalId: "rental-1",
+          }),
+        );
+        expect(result).toEqual({
+          processedCount: 1,
+          successCount: 0,
+          failureCount: 1,
+        });
+      },
+    );
+
+    // The dispute still owns the deposit decision: letting the hold go before
+    // bailing out would hand the renter back money the dispute may capture.
+    it("does not release a frozen dispute's deposit or send a transfer", async () => {
+      mockFindEligibleForPayout.mockResolvedValue([
+        rentalWithTransfer("frozen"),
+      ]);
+
+      await PaymentLifecycleService.processPayouts(20);
+
+      expect(mockReleaseDepositHold).not.toHaveBeenCalled();
+      expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalled();
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+    });
+
+    // A transfer that already went out (payout status write lost) still
+    // completes: releasing the deposit and marking the payout is all that is
+    // left, and no second transfer is sent.
+    it("completes a payout whose transfer already completed, without a second transfer", async () => {
+      mockFindEligibleForPayout.mockResolvedValue([
+        rentalWithTransfer("completed"),
+      ]);
+      mockReleaseDepositHold.mockResolvedValue(undefined);
+
+      const result = await PaymentLifecycleService.processPayouts(20);
+
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+      expect(mockUpdatePayoutStatus).toHaveBeenCalledWith(
+        "rental-1",
+        "completed",
+      );
+      expect(result.successCount).toBe(1);
+    });
+  });
 });
 
 // =====================
@@ -511,7 +598,9 @@ describe("PaymentLifecycleService.scheduleDepositHolds", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFindScheduledDepositsNearPickup.mockResolvedValue([]);
-    mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+    // The claim wins and every compare-and-swap lands by default (CONC-10).
+    mockClaimForDepositHold.mockResolvedValue(true);
+    mockUpdateDepositHoldStatus.mockResolvedValue(true);
   });
 
   it("returns processedCount: 0 when no eligible rentals", async () => {
@@ -548,6 +637,10 @@ describe("PaymentLifecycleService.scheduleDepositHolds", () => {
         amount: 200,
       }),
     );
+    // The cron keeps placeDepositHold's default deposit-hold-{rentalId} key.
+    expect(mockPlaceDepositHold.mock.calls[0][0]).not.toHaveProperty(
+      "idempotencyKey",
+    );
   });
 
   it("updates depositHoldStatus to 'held' on success", async () => {
@@ -567,46 +660,6 @@ describe("PaymentLifecycleService.scheduleDepositHolds", () => {
     );
   });
 
-  /**
-   * UAT-P1-16: Eligible row with depositHoldStatus = 'failed' is returned by
-   * findScheduledDepositsNearPickup (simulated here). Cron retries with renter's
-   * payment method; success transitions to held with timestamp. No failure
-   * notifications or ops alert on success.
-   */
-  it("UAT-P1-16: retries previously failed deposit — hold succeeds, held + depositHoldPlacedAt, no ops alert", async () => {
-    const rental = createMockDepositRental({
-      lifecycle: { depositHoldStatus: "failed" },
-    });
-    mockFindScheduledDepositsNearPickup.mockResolvedValue([rental]);
-    mockPlaceDepositHold.mockResolvedValue({
-      success: true,
-      paymentIntentId: "pi_dep_retry_ok",
-    });
-
-    const result = await PaymentLifecycleService.scheduleDepositHolds(20);
-
-    expect(mockPlaceDepositHold).toHaveBeenCalledWith(
-      expect.objectContaining({
-        rentalId: "rental-1",
-        customerId: "cus_123",
-        paymentMethodId: "pm_456",
-        amount: 200,
-      }),
-    );
-    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-      "rental-1",
-      "held",
-      expect.objectContaining({ depositHoldPlacedAt: expect.any(Date) }),
-    );
-    expect(mockSendNotification).not.toHaveBeenCalled();
-    expect(mockSendOpsAlert).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      processedCount: 1,
-      successCount: 1,
-      failureCount: 0,
-    });
-  });
-
   it("updates depositHoldStatus to 'failed' on hold failure", async () => {
     const rental = createMockDepositRental();
     mockFindScheduledDepositsNearPickup.mockResolvedValue([rental]);
@@ -620,6 +673,7 @@ describe("PaymentLifecycleService.scheduleDepositHolds", () => {
     expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
       "rental-1",
       "failed",
+      { fromStatus: "placing" },
     );
   });
 
@@ -657,6 +711,123 @@ describe("PaymentLifecycleService.scheduleDepositHolds", () => {
 
     expect(mockPlaceDepositHold).not.toHaveBeenCalled();
     expect(result.failureCount).toBe(1);
+    // Handed back to `scheduled`, so the next run sees it, as before.
+    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
+      "rental-1",
+      "scheduled",
+      { fromStatus: "placing" },
+    );
+  });
+
+  // CONC-10: the eligible list is a snapshot. A renter's cancel or an
+  // overlapping run can take the row before this run reaches it.
+  it("skips a rental whose claim is lost, without calling Stripe", async () => {
+    mockFindScheduledDepositsNearPickup.mockResolvedValue([
+      createMockDepositRental({ rentalId: "rental-1" }),
+      createMockDepositRental({ rentalId: "rental-2" }),
+    ]);
+    mockClaimForDepositHold.mockImplementation(
+      async (id: string) => id === "rental-2",
+    );
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_2",
+    });
+
+    const result = await PaymentLifecycleService.scheduleDepositHolds(20);
+
+    expect(mockPlaceDepositHold).toHaveBeenCalledTimes(1);
+    expect(mockPlaceDepositHold).toHaveBeenCalledWith(
+      expect.objectContaining({ rentalId: "rental-2" }),
+    );
+    expect(result.successCount).toBe(1);
+    expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalledWith(
+      "rental-1",
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it("finalizes the hold only while the claim is still ours", async () => {
+    mockFindScheduledDepositsNearPickup.mockResolvedValue([
+      createMockDepositRental(),
+    ]);
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_123",
+    });
+
+    await PaymentLifecycleService.scheduleDepositHolds(20);
+
+    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
+      "rental-1",
+      "held",
+      expect.objectContaining({ fromStatus: "placing" }),
+    );
+    // The auth id lands before `held`, so a reader of `held` can release it.
+    expect(mockDbUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      mockUpdateDepositHoldStatus.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("releases a hold placed on a rental cancelled mid-placement, and alerts", async () => {
+    mockFindScheduledDepositsNearPickup.mockResolvedValue([
+      createMockDepositRental(),
+    ]);
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_123",
+    });
+    mockUpdateDepositHoldStatus.mockResolvedValue(false);
+    mockReleaseDepositHold.mockResolvedValue(undefined);
+
+    const result = await PaymentLifecycleService.scheduleDepositHolds(20);
+
+    expect(mockReleaseDepositHold).toHaveBeenCalledWith("pi_dep_123");
+    expect(mockSendOpsAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "deposit_hold_released_after_race",
+        rentalId: "rental-1",
+      }),
+    );
+    expect(result).toMatchObject({ successCount: 0, failureCount: 1 });
+  });
+
+  it("pages ops by email when releasing a raced hold fails", async () => {
+    mockFindScheduledDepositsNearPickup.mockResolvedValue([
+      createMockDepositRental(),
+    ]);
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_123",
+    });
+    mockUpdateDepositHoldStatus.mockResolvedValue(false);
+    mockReleaseDepositHold.mockRejectedValue(new Error("stripe down"));
+
+    await PaymentLifecycleService.scheduleDepositHolds(20);
+
+    expect(mockSendOpsAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "deposit_hold_race_release_failed",
+        sendEmailAlert: true,
+      }),
+    );
+  });
+
+  it("stays silent when a failed hold's row was already taken by a cancel", async () => {
+    mockFindScheduledDepositsNearPickup.mockResolvedValue([
+      createMockDepositRental(),
+    ]);
+    mockPlaceDepositHold.mockResolvedValue({
+      success: false,
+      error: "Card declined",
+    });
+    mockUpdateDepositHoldStatus.mockResolvedValue(false);
+
+    await PaymentLifecycleService.scheduleDepositHolds(20);
+
+    expect(mockSendNotification).not.toHaveBeenCalled();
+    expect(mockSendOpsAlert).not.toHaveBeenCalled();
   });
 
   it("resolves payment method from Stripe when not stored on rental", async () => {
@@ -729,33 +900,6 @@ describe("PaymentLifecycleService.scheduleDepositHolds", () => {
 
     await PaymentLifecycleService.scheduleDepositHolds(20);
 
-    expect(mockSendOpsAlert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event: "deposit_hold_failed",
-        rentalId: "rental-1",
-        sendEmailAlert: true,
-      }),
-    );
-  });
-
-  /** UAT-P1-16 step 5: repeat failure — status stays failed, ops alert, no duplicate renter/owner alerts. */
-  it("does not re-notify renter or owner when hold fails again and status was already failed", async () => {
-    const rental = createMockDepositRental({
-      lifecycle: { depositHoldStatus: "failed" },
-    });
-    mockFindScheduledDepositsNearPickup.mockResolvedValue([rental]);
-    mockPlaceDepositHold.mockResolvedValue({
-      success: false,
-      error: "Card declined",
-    });
-
-    await PaymentLifecycleService.scheduleDepositHolds(20);
-
-    expect(mockSendNotification).not.toHaveBeenCalled();
-    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
-      "rental-1",
-      "failed",
-    );
     expect(mockSendOpsAlert).toHaveBeenCalledWith(
       expect.objectContaining({
         event: "deposit_hold_failed",
@@ -868,6 +1012,8 @@ describe("PaymentLifecycleService.monitorDepositExpiry", () => {
 describe("PaymentLifecycleService.retryDepositHold", () => {
   const futureDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
+  // pm_456 is the stored card whose hold failed; pm_new is the renter's
+  // current default.
   const mockRentalRequest = {
     id: "req-1",
     renterId: "renter-1",
@@ -882,7 +1028,13 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
     mockGetRentalRequestById.mockResolvedValue(mockRentalRequest);
     mockGetRentalByRequestId.mockResolvedValue({ id: "rental-1" });
     mockGetByRentalId.mockResolvedValue({ depositHoldStatus: "failed" });
-    mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+    mockClaimForDepositHold.mockResolvedValue(true);
+    mockUpdateDepositHoldStatus.mockResolvedValue(true);
+    mockUpdateRentalRequestPaymentMethod.mockResolvedValue(undefined);
+    mockCustomersRetrieve.mockResolvedValue({
+      invoice_settings: { default_payment_method: "pm_new" },
+    });
+    mockPaymentMethodsList.mockResolvedValue({ data: [] });
     // Mock db.select for user lookup
     mockDbSelectResult.length = 0;
     mockDbSelectResult.push({ stripeCustomerId: "cus_123" });
@@ -904,8 +1056,37 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
       expect.objectContaining({
         rentalId: "rental-1",
         customerId: "cus_123",
-        paymentMethodId: "pm_456",
+        paymentMethodId: "pm_new",
         amount: 200,
+      }),
+    );
+  });
+
+  it("uses the renter's current default card, not the stored card that failed", async () => {
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+
+    await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
+
+    expect(mockCustomersRetrieve).toHaveBeenCalledWith("cus_123");
+    expect(mockPlaceDepositHold).toHaveBeenCalledWith(
+      expect.objectContaining({ paymentMethodId: "pm_new" }),
+    );
+  });
+
+  it("keys the hold on the rental and the card", async () => {
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+
+    await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
+
+    expect(mockPlaceDepositHold).toHaveBeenCalledWith(
+      expect.objectContaining({
+        idempotencyKey: "deposit-hold-rental-1-pm_new",
       }),
     );
   });
@@ -934,6 +1115,55 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
     await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
 
     expect(mockDbUpdate).toHaveBeenCalled();
+  });
+
+  it("records the new card on the rental request on success", async () => {
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+
+    await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
+
+    expect(mockUpdateRentalRequestPaymentMethod).toHaveBeenCalledWith(
+      "req-1",
+      "pm_new",
+    );
+  });
+
+  it("does not rewrite the stored card when the default is the same card", async () => {
+    mockCustomersRetrieve.mockResolvedValue({
+      invoice_settings: { default_payment_method: "pm_456" },
+    });
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+
+    await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
+
+    expect(mockUpdateRentalRequestPaymentMethod).not.toHaveBeenCalled();
+  });
+
+  it("still succeeds when recording the new card fails", async () => {
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+    mockUpdateRentalRequestPaymentMethod.mockRejectedValue(
+      new Error("DB down"),
+    );
+
+    const result = await PaymentLifecycleService.retryDepositHold(
+      "req-1",
+      "renter-1",
+    );
+
+    expect(result).toEqual({ success: true });
+    expect(mockCaptureNonCriticalError).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({ action: "record_deposit_payment_method" }),
+    );
   });
 
   it("returns error when rental request not found", async () => {
@@ -981,6 +1211,7 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
       success: false,
       error: "Deposit hold is not in a failed state",
     });
+    expect(mockPlaceDepositHold).not.toHaveBeenCalled();
   });
 
   it("returns error when lifecycle record not found", async () => {
@@ -1015,6 +1246,53 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
     });
   });
 
+  // "Started" means the pickup day has begun in Central (`pickupInstant`), not
+  // that the instant a mobile-stored day parses to (7pm Central the evening
+  // before) has passed.
+  describe("from the start of the pickup day in Central", () => {
+    const oct27 = new Date(2026, 9, 27);
+    const at = (now: string) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(now));
+      mockGetRentalRequestById.mockResolvedValue({
+        ...mockRentalRequest,
+        startDate: oct27,
+      });
+      mockPlaceDepositHold.mockResolvedValue({
+        success: true,
+        paymentIntentId: "pi_dep_new",
+      });
+    };
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("still retries an Oct 27 hold at 8pm Central on Oct 26", async () => {
+      at("2026-10-27T01:00:00Z");
+
+      const result = await PaymentLifecycleService.retryDepositHold(
+        "req-1",
+        "renter-1",
+      );
+
+      expect(result).toEqual({ success: true });
+    });
+
+    it("refuses once the pickup day has started", async () => {
+      at("2026-10-27T05:00:00Z");
+
+      const result = await PaymentLifecycleService.retryDepositHold(
+        "req-1",
+        "renter-1",
+      );
+
+      expect(result).toEqual({
+        success: false,
+        error: "Rental has already started",
+      });
+    });
+  });
+
   it("returns error when renter has no Stripe customer ID", async () => {
     mockDbSelectResult.length = 0;
     mockDbSelectResult.push({ stripeCustomerId: null });
@@ -1030,31 +1308,7 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
     });
   });
 
-  it("resolves payment method from Stripe when not stored on request", async () => {
-    mockGetRentalRequestById.mockResolvedValue({
-      ...mockRentalRequest,
-      paymentMethodId: null,
-    });
-    mockCustomersRetrieve.mockResolvedValue({
-      invoice_settings: { default_payment_method: "pm_default" },
-    });
-    mockPlaceDepositHold.mockResolvedValue({
-      success: true,
-      paymentIntentId: "pi_dep_new",
-    });
-
-    await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
-
-    expect(mockPlaceDepositHold).toHaveBeenCalledWith(
-      expect.objectContaining({ paymentMethodId: "pm_default" }),
-    );
-  });
-
   it("falls back to first card when no default payment method", async () => {
-    mockGetRentalRequestById.mockResolvedValue({
-      ...mockRentalRequest,
-      paymentMethodId: null,
-    });
     mockCustomersRetrieve.mockResolvedValue({
       invoice_settings: { default_payment_method: null },
     });
@@ -1073,11 +1327,7 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
     );
   });
 
-  it("returns error when no payment method can be resolved", async () => {
-    mockGetRentalRequestById.mockResolvedValue({
-      ...mockRentalRequest,
-      paymentMethodId: null,
-    });
+  it("returns error when no payment method can be resolved, even with a stored card", async () => {
     mockCustomersRetrieve.mockResolvedValue({
       invoice_settings: { default_payment_method: null },
     });
@@ -1092,6 +1342,7 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
       success: false,
       error: "No payment method found. Please add a payment method first.",
     });
+    expect(mockPlaceDepositHold).not.toHaveBeenCalled();
   });
 
   it("returns error from placeDepositHold on failure", async () => {
@@ -1109,7 +1360,85 @@ describe("PaymentLifecycleService.retryDepositHold", () => {
       success: false,
       error: "Card was declined",
     });
-    expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalled();
+    // The claim is handed back so the renter can try again (CONC-10).
+    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledTimes(1);
+    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
+      "rental-1",
+      "failed",
+      { fromStatus: "placing" },
+    );
+    expect(mockUpdateRentalRequestPaymentMethod).not.toHaveBeenCalled();
     expect(mockSendNotification).not.toHaveBeenCalled();
+  });
+
+  // CONC-10: a second concurrent retry (e.g. on another card, so another
+  // idempotency key) or a racing cancel took the row first.
+  it("refuses without calling Stripe when the claim is lost", async () => {
+    mockClaimForDepositHold.mockResolvedValue(false);
+
+    const result = await PaymentLifecycleService.retryDepositHold(
+      "req-1",
+      "renter-1",
+    );
+
+    expect(result).toEqual({
+      success: false,
+      error: "Deposit hold is not in a failed state",
+    });
+    expect(mockClaimForDepositHold).toHaveBeenCalledWith("rental-1");
+    expect(mockPlaceDepositHold).not.toHaveBeenCalled();
+    expect(mockUpdateDepositHoldStatus).not.toHaveBeenCalled();
+  });
+
+  it("claims only after its pre-checks, so none of them strands a claim", async () => {
+    mockCustomersRetrieve.mockResolvedValue({ invoice_settings: {} });
+    mockPaymentMethodsList.mockResolvedValue({ data: [] });
+
+    const result = await PaymentLifecycleService.retryDepositHold(
+      "req-1",
+      "renter-1",
+    );
+
+    expect(result.success).toBe(false);
+    expect(mockClaimForDepositHold).not.toHaveBeenCalled();
+  });
+
+  it("finalizes the hold only while the claim is still ours", async () => {
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+
+    await PaymentLifecycleService.retryDepositHold("req-1", "renter-1");
+
+    expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
+      "rental-1",
+      "held",
+      expect.objectContaining({ fromStatus: "placing" }),
+    );
+  });
+
+  it("releases a hold whose rental was cancelled mid-placement", async () => {
+    mockPlaceDepositHold.mockResolvedValue({
+      success: true,
+      paymentIntentId: "pi_dep_new",
+    });
+    mockUpdateDepositHoldStatus.mockResolvedValue(false);
+    mockReleaseDepositHold.mockResolvedValue(undefined);
+
+    const result = await PaymentLifecycleService.retryDepositHold(
+      "req-1",
+      "renter-1",
+    );
+
+    expect(result.success).toBe(false);
+    expect(mockReleaseDepositHold).toHaveBeenCalledWith("pi_dep_new");
+    expect(mockSendOpsAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "deposit_hold_released_after_race",
+        rentalId: "rental-1",
+      }),
+    );
+    expect(mockUpdateRentalRequestPaymentMethod).not.toHaveBeenCalled();
   });
 });

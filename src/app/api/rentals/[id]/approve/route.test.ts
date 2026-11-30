@@ -7,10 +7,15 @@ const mockRentalRequest = {
   id: "req-123",
   listingId: "listing-1",
   listingName: "Test Listing",
+  listingStatus: "available",
+  listingIsActive: true,
+  listingApprovalStatus: "approved",
+  listingCommunityId: "community-1",
   renterId: "renter-1",
   ownerId: "owner-1",
-  startDate: new Date("2025-02-01"),
-  endDate: new Date("2025-02-05"),
+  // Relative, so approve's start-day check (BIZ-10) never rots the fixture.
+  startDate: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000),
+  endDate: new Date(Date.now() + 9 * 24 * 60 * 60 * 1000),
   totalAmount: "60.00",
   securityDeposit: "0",
   deliveryRequested: false,
@@ -33,19 +38,34 @@ const mockRentalRequest = {
 // the auth chain (requireAuthResponse → getCurrentUserId) and the real
 // handleApiError mapping (PaymentSetupRequiredError → 403) are exercised here,
 // not stubbed. The owner is authenticated as "owner-1" by default.
-vi.mock("@/features/auth/utils/session", () => ({
-  getCurrentUserId: vi.fn().mockResolvedValue("owner-1"),
-  getCurrentUser: vi.fn(),
-  getAuthenticatedUser: vi.fn(),
-  requireAuth: vi.fn(),
-}));
+vi.mock("@/features/auth/utils/session", () => {
+  const getCurrentUserId = vi.fn().mockResolvedValue("owner-1");
+  return {
+    getCurrentUserId,
+    getCurrentUser: vi.fn(),
+    // Derived from getCurrentUserId so a test that re-mocks it still decides
+    // who is signed in (requireAuthResponse reads this since SEC-01).
+    getAuthenticatedUser: async () => {
+      const id = await getCurrentUserId();
+      return id
+        ? { user: { id, status: "active" }, userId: id, isAdmin: false }
+        : null;
+    },
+    requireAuth: vi.fn(),
+  };
+});
 
 vi.mock("@/dal", () => ({
+  communityDAL: {
+    isVisibleInCommunity: vi.fn().mockResolvedValue(true),
+    areMutuallyVisible: vi.fn().mockResolvedValue(true),
+  },
   rentalDAL: {
     getRentalRequestById: vi.fn(),
     updateRentalRequestPaymentStatus: vi.fn().mockResolvedValue(undefined),
     updateRentalRequestPaymentMethod: vi.fn().mockResolvedValue(undefined),
     claimRentalRequestPaymentProcessing: vi.fn().mockResolvedValue(true),
+    reserveDatesForApproval: vi.fn().mockResolvedValue({ ok: true }),
     approveRentalRequest: vi.fn().mockResolvedValue(undefined),
     getRentalByRequestId: vi.fn().mockResolvedValue({ id: "rental-456" }),
     getApprovedRentalCountForRenter: vi.fn().mockResolvedValue(1),
@@ -59,6 +79,7 @@ vi.mock("@/dal", () => ({
     getConnectedAccountId: vi.fn().mockResolvedValue("acct_123"),
     isConnectOnboardingComplete: vi.fn().mockResolvedValue(true),
     updateConnectOnboardingStatus: vi.fn().mockResolvedValue(undefined),
+    isActiveAccount: vi.fn().mockResolvedValue(true),
     getUserById: vi.fn().mockImplementation((id: string) =>
       Promise.resolve({
         id,
@@ -150,6 +171,7 @@ vi.mock("@/features/rentals/notifications/rental-approved", () => ({
 
 import { rentalDAL, userDAL } from "@/dal";
 import { getAccountStatus } from "@/services/stripe/connect";
+import { chargeRentalPayment } from "@/services/stripe/rental-payments";
 
 describe("POST /api/rentals/[id]/approve", () => {
   const originalFetch = globalThis.fetch;
@@ -205,6 +227,33 @@ describe("POST /api/rentals/[id]/approve", () => {
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
     expect(body.rentalRequestId).toBe("req-123");
+  });
+
+  // CONC-01: another request was approved over these dates first. The client
+  // gets the quote flow's DATES_UNAVAILABLE code, and nothing is charged.
+  it("returns 409 DATES_UNAVAILABLE when the dates are taken, and charges nothing", async () => {
+    vi.mocked(rentalDAL.reserveDatesForApproval).mockResolvedValueOnce({
+      ok: false,
+    });
+    const { POST } = await import("./route");
+    const request = new NextRequest(
+      "http://localhost:3000/api/rentals/req-123/approve",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      },
+    );
+
+    const response = await POST(request, {
+      params: Promise.resolve({ id: "req-123" }),
+    });
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({
+      code: "DATES_UNAVAILABLE",
+    });
+    expect(chargeRentalPayment).not.toHaveBeenCalled();
   });
 
   describe("Stripe Connect gating", () => {

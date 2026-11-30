@@ -6,7 +6,9 @@ import path from "path";
 export default defineConfig({
   plugins: [react()],
   test: {
-    exclude: ["e2e/**", "**/node_modules/**"],
+    // Real-Postgres tests run only via `bun run test:integration`
+    // (vitest.integration.config.mjs); they would fail here without a DB.
+    exclude: ["e2e/**", "**/node_modules/**", "**/*.integration.test.ts"],
     onConsoleLog(log) {
       if (log.includes("NotSupportedError")) return false;
       if (log.includes("non-boolean attribute `fill`")) return false;
@@ -77,7 +79,8 @@ export default defineConfig({
         "src/app/**/*.tsx", // Next.js page files - just wrappers
         "src/app/**/*.ts", // layouts, loading, not-found files
         "src/components/ui/**", // shadcn primitives, not your logic
-        "src/services/better-auth/**", // third-party auth config
+        "src/services/better-auth/index.ts", // composition root: builds the drizzle adapter
+        "src/services/better-auth/e2e-google-plugin.ts", // E2E-only OAuth stub
         "src/instrumentation*.ts", // observability setup
         "src/proxy.ts", // infra config
         "src/**/index.ts", // barrel files, no logic

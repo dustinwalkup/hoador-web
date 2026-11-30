@@ -27,7 +27,12 @@ import {
 } from "./types";
 import { schema } from "@/db/schemas";
 import { NotFoundError, ValidationError } from "./errors";
+import { ownerVisibleToViewerHome } from "./visibility-sql";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
+import {
+  bucketDistanceMiles,
+  PRIVACY_GRID_DEGREES,
+} from "@/lib/utils/geo-privacy";
 
 const {
   listings,
@@ -138,6 +143,21 @@ export interface GarageListingFilters {
   rentalStatus?: "available" | "rented"; // Only for active listings
 }
 
+/**
+ * The listing owner's point snapped to the center of its privacy grid cell,
+ * for use as the target of `ST_Distance`. Distance to the exact point let any
+ * member trilaterate an owner's home by moving their own address (PRIV-02).
+ * The grid matches `snapCoordinatesForPrivacy`, minus its per-user offset: a
+ * seeded hash per row is fragile in raw SQL, and the cell still bounds
+ * trilateration. The viewer's own point is left exact.
+ */
+function snappedOwnerPointSql() {
+  return sql`ST_Point(
+    floor(${userAddresses.longitude}::float / ${PRIVACY_GRID_DEGREES}::float) * ${PRIVACY_GRID_DEGREES}::float + ${PRIVACY_GRID_DEGREES / 2}::float,
+    floor(${userAddresses.latitude}::float / ${PRIVACY_GRID_DEGREES}::float) * ${PRIVACY_GRID_DEGREES}::float + ${PRIVACY_GRID_DEGREES / 2}::float
+  )::geography`;
+}
+
 export class ListingDAL extends BaseDAL {
   // Cache for user locations to avoid repeated queries
   private userLocationCache = new Map<
@@ -177,7 +197,7 @@ export class ListingDAL extends BaseDAL {
         calculatedDistance: sql<number>`
               ST_Distance(
                 ST_Point(${userLocation.longitude}::float, ${userLocation.latitude}::float)::geography,
-                ST_Point(${userAddresses.longitude}::float, ${userAddresses.latitude}::float)::geography
+                ${snappedOwnerPointSql()}
               ) / 1609.34
             `.as("distance_miles"),
       };
@@ -414,6 +434,7 @@ export class ListingDAL extends BaseDAL {
           : undefined,
         securityDeposit: Number(listing.securityDeposit),
         status: listing.status,
+        isActive: listing.isActive,
         specifications: listing.specifications,
         instructions: listing.instructions || undefined,
         safetyNotes: listing.safetyNotes || undefined,
@@ -489,58 +510,12 @@ export class ListingDAL extends BaseDAL {
           ownerId: true,
           communityId: true,
           approvalStatus: true,
-          name: true,
-          description: true,
-          categoryId: true,
-          condition: true,
-          dailyRate: true,
-          weeklyRate: true,
-          monthlyRate: true,
         },
       });
 
       if (!currentListing) {
         throw new NotFoundError("Listing", id);
       }
-
-      // Get current images for comparison
-      const currentImagesData = await this.db
-        .select({
-          id: listingImages.id,
-          imageUrl: listingImages.imageUrl,
-          orderIndex: listingImages.orderIndex,
-        })
-        .from(listingImages)
-        .where(eq(listingImages.listingId, id))
-        .orderBy(listingImages.orderIndex);
-
-      // Map to ensure orderIndex is always a number
-      const currentImages = currentImagesData.map((img) => ({
-        id: img.id,
-        imageUrl: img.imageUrl,
-        orderIndex: img.orderIndex || 0,
-      }));
-
-      // Check if significant changes were made
-      const hasSignificantChanges = this.hasSignificantChanges(
-        {
-          name: currentListing.name,
-          description: currentListing.description,
-          categoryId: currentListing.categoryId,
-          condition: currentListing.condition,
-          dailyRate: Number(currentListing.dailyRate),
-          weeklyRate: currentListing.weeklyRate
-            ? Number(currentListing.weeklyRate)
-            : undefined,
-          monthlyRate: currentListing.monthlyRate
-            ? Number(currentListing.monthlyRate)
-            : undefined,
-        },
-        updates,
-        currentImages,
-        // New images would need to be passed if available, but for now we'll check based on updates
-        undefined,
-      );
 
       // Sanitize text fields if provided
       if (updates.name !== undefined) {
@@ -577,21 +552,32 @@ export class ListingDAL extends BaseDAL {
         updatedAt: new Date(),
       };
 
-      // Handle approval status reset based on listing state:
-      // - Approved listings: significant edits require re-review
-      // - Rejected listings: ANY edit resubmits for review (owner is fixing issues)
+      // Approval status on edit:
+      // - Rejected listings: ANY field edit resubmits for review (the owner is
+      //   fixing the rejection). Unchanged.
+      // - Approved listings: field edits (name, description, pricing, category,
+      //   condition, …) NO LONGER re-trigger review — only image changes do,
+      //   and those come through the image routes, not this method (Req 2.7.1).
+      //   The previous significant-fields trigger is intentionally removed.
+      //
+      // Resubmitting also CLEARS `rejectionReason`. The column answers "why is
+      // this listing currently rejected", so once it is back in `pending_review`
+      // any value there is stale by definition — and every consumer that renders
+      // it (the garage's pending-review tab, the owner's edit banner, the mobile
+      // Manage tab) keys off the row rather than the status, so a leftover reason
+      // shows an owner a rejection banner on a listing that is queued for review.
+      //
+      // Nothing is lost. `rejectionReason` is an accumulating "latest display"
+      // scalar (see `appendReviewScalar`), while the durable moderation history
+      // lives in `review_events` — every rejection writes a row there carrying
+      // its note, and the admin review card reads that timeline, not this column.
+      // The one visible consequence: after a resubmit, a subsequent rejection
+      // starts a fresh chain instead of appending to the old one. That is the
+      // intent — the chain is a display convenience, not the record.
       let didResubmit = false;
       if (currentListing.approvalStatus === "rejected") {
-        // Rejected listings reset to pending_review on any edit
-        // This allows owners to fix issues and resubmit
         updateData.approvalStatus = "pending_review";
-        didResubmit = true;
-      } else if (
-        hasSignificantChanges &&
-        currentListing.approvalStatus === "approved"
-      ) {
-        // Approved listings only reset on significant changes
-        updateData.approvalStatus = "pending_review";
+        updateData.rejectionReason = null;
         didResubmit = true;
       }
       if (updates.dailyRate !== undefined)
@@ -633,6 +619,58 @@ export class ListingDAL extends BaseDAL {
     }
   }
 
+  /**
+   * Send an **approved** listing back to review because a new image was added.
+   *
+   * This is the images-only re-review rule as amended (Req 2.7.1): only
+   * **adding** an image re-triggers review, because only a new image can
+   * introduce un-moderated content. Removing or reordering already-approved
+   * images does not, and neither do field edits. The sole caller is the image
+   * upload path — none of these flow through `updateListing`, so the trigger
+   * lives here.
+   *
+   * Only `approved` listings move: a `pending_review` listing is already in the
+   * queue, and a `rejected` one stays rejected until the owner resubmits via a
+   * full edit — an added image must not thrash either state. Emits the same
+   * `provider_resubmitted` review event as an owner edit-resubmit, for a
+   * consistent moderation history.
+   *
+   * Idempotent-ish: a no-op (and no event) when the listing is not approved.
+   * Spec: hoador-mobile/specs/mobile-app/tasks/epic-02-backend-services.md § 2.7 (D-E2-12).
+   */
+  async markApprovedListingPendingReview(
+    listingId: string,
+    actorUserId: string,
+  ): Promise<void> {
+    try {
+      // Only flip if currently approved. The conditional UPDATE also guards the
+      // race where two image edits land together — the second sees the row
+      // already `pending_review` and changes nothing.
+      const [updated] = await this.db
+        .update(listings)
+        .set({ approvalStatus: "pending_review", updatedAt: new Date() })
+        .where(
+          and(
+            eq(listings.id, listingId),
+            eq(listings.approvalStatus, "approved"),
+          ),
+        )
+        .returning({ id: listings.id });
+
+      if (!updated) return; // not approved → nothing to do, no event
+
+      await this.db.insert(reviewEvents).values({
+        entityKind: "tool_listing",
+        entityId: listingId,
+        eventType: "provider_resubmitted",
+        actorUserId,
+        note: "Images changed on an approved listing",
+      });
+    } catch (error) {
+      this.handleError(error, "markApprovedListingPendingReview");
+    }
+  }
+
   async updateListingStatus(
     id: string,
     status: "available" | "rented" | "maintenance" | "inactive",
@@ -657,8 +695,45 @@ export class ListingDAL extends BaseDAL {
     }
   }
 
+  /**
+   * Whether any rental request, in any status, was ever made for the listing.
+   * Once one exists, the listing's row anchors records that must outlive it:
+   * payments, the payout lifecycle, the signed agreement (DB-01).
+   */
+  async hasRentalHistory(listingId: string): Promise<boolean> {
+    try {
+      const [row] = await this.db
+        .select({ id: rentalRequests.id })
+        .from(rentalRequests)
+        .where(eq(rentalRequests.listingId, listingId))
+        .limit(1);
+      return row !== undefined;
+    } catch (error) {
+      this.handleError(error, "hasRentalHistory");
+    }
+  }
+
+  /**
+   * Delete a listing, or archive it (`isActive = false`) if it has rental
+   * history. A hard delete cascaded through its rental requests and rentals
+   * and destroyed completed rentals' payment records, payout rows and signed
+   * agreements, while the Stripe charges stayed where they were (DB-01).
+   * Either way the listing leaves every active surface.
+   */
   async deleteListing(id: string): Promise<void> {
     try {
+      if (await this.hasRentalHistory(id)) {
+        const archived = await this.db
+          .update(listings)
+          .set({ isActive: false, updatedAt: new Date() })
+          .where(eq(listings.id, id))
+          .returning({ id: listings.id });
+        if (archived.length === 0) {
+          throw new NotFoundError("Listing", id);
+        }
+        return;
+      }
+
       // Fetch blob pathnames before cascade delete removes the image records
       const images = await this.db
         .select({ blobPathname: listingImages.blobPathname })
@@ -746,11 +821,16 @@ export class ListingDAL extends BaseDAL {
       //                  exact community; here we require it to be `true`.
       // Absence of an owner row = not visible (fail-closed) — the INNER JOIN
       // drops the listing.
+      //   - owner side, viewer's home: a listing lives in its owner's primary
+      //                  community, which can't be hidden, so the join above
+      //                  never fails on its own. The owner must also not have
+      //                  hidden the viewer's home community (SETTINGS-004).
       const whereConditions = [
         statusFilter,
         eq(listings.isActive, true),
         inArray(listings.communityId, visibleCommunityIds),
         eq(communityVisibility.isVisible, true),
+        ownerVisibleToViewerHome(listings.ownerId, userId),
       ];
 
       // Filter by approval status based on user type
@@ -927,26 +1007,34 @@ export class ListingDAL extends BaseDAL {
         });
       }
 
-      // Get first image for each listing (matching getUserlistings pattern)
+      // First image per listing, in ONE query for the whole page (it used to
+      // be one query per listing). Same shape as
+      // `_enrichListingsWithRatingsAndImages`.
+      //
+      // LOWEST order index, not `orderIndex = 0`. Images are inserted at
+      // `max + 1` and deletion (`DELETE /api/listings/[id]/images/[imageId]`)
+      // removes the row without reindexing the survivors — so deleting a
+      // listing's first image leaves indexes 1,2,… and an `= 0` lookup finds
+      // nothing. That listing then renders with NO thumbnail anywhere (web
+      // explore and the mobile feed both read this) despite having images.
+      // The ascending sort makes "first row per listing wins" below pick the
+      // lowest surviving index.
       const listingIds = listingsWithRelations.map((t) => t.listing.id);
       const listingImagesMap = new Map<string, string>();
 
       if (listingIds.length > 0) {
-        // Get first image for each listing individually to match getUserlistings behavior
-        for (const listingId of listingIds) {
-          const firstImage = await this.db
-            .select({ imageUrl: listingImages.imageUrl })
-            .from(listingImages)
-            .where(
-              and(
-                eq(listingImages.listingId, listingId),
-                eq(listingImages.orderIndex, 0),
-              ),
-            )
-            .limit(1);
+        const allImages = await this.db
+          .select({
+            listingId: listingImages.listingId,
+            imageUrl: listingImages.imageUrl,
+          })
+          .from(listingImages)
+          .where(inArray(listingImages.listingId, listingIds))
+          .orderBy(asc(listingImages.orderIndex));
 
-          if (firstImage[0]?.imageUrl) {
-            listingImagesMap.set(listingId, firstImage[0].imageUrl);
+        for (const img of allImages) {
+          if (img.listingId && !listingImagesMap.has(img.listingId)) {
+            listingImagesMap.set(img.listingId, img.imageUrl);
           }
         }
       }
@@ -959,11 +1047,16 @@ export class ListingDAL extends BaseDAL {
             : 0;
           const ownerRevCount = item.owner.reviewCount ?? 0;
 
-          // Use database-calculated distance if available, otherwise undefined
-          const distanceMiles =
+          // Database-calculated distance (to the owner's snapped cell) if
+          // available, bucketed to 0.5 mi; otherwise undefined
+          const calculatedDistance =
             "calculatedDistance" in item
-              ? (item as typeof item & { calculatedDistance: number })
+              ? (item as typeof item & { calculatedDistance: number | null })
                   .calculatedDistance
+              : undefined;
+          const distanceMiles =
+            calculatedDistance != null
+              ? bucketDistanceMiles(Number(calculatedDistance))
               : undefined;
 
           return {
@@ -1040,6 +1133,32 @@ export class ListingDAL extends BaseDAL {
       return this._enrichListingsWithRatingsAndImages(userListings);
     } catch (error) {
       this.handleError(error, "getUserListings");
+    }
+  }
+
+  /**
+   * The user's most recently updated listings, id/name/updatedAt only, for the
+   * dashboard activity feed. `getUserListings` loads every listing plus every
+   * image and rating for each, only for the feed to keep the newest few
+   * (PERF-01).
+   */
+  async getUserListingsForFeed(
+    userId: string,
+    limit: number,
+  ): Promise<Array<{ id: string; name: string; updatedAt: Date }>> {
+    try {
+      return await this.db
+        .select({
+          id: listings.id,
+          name: listings.name,
+          updatedAt: listings.updatedAt,
+        })
+        .from(listings)
+        .where(eq(listings.ownerId, userId))
+        .orderBy(desc(listings.updatedAt))
+        .limit(limit);
+    } catch (error) {
+      this.handleError(error, "getUserListingsForFeed");
     }
   }
 
@@ -1342,18 +1461,18 @@ export class ListingDAL extends BaseDAL {
 
     const listingIds = userListings.map((l) => l.id);
 
+    // Same reason as `searchListings`: match on the LOWEST order index rather
+    // than exactly 0, because image deletion doesn't reindex the survivors.
+    // The ascending sort makes the "first row per listing wins" loop below
+    // deterministic — it was previously relying on `= 0` being unique.
     const allFirstImages = await this.db
       .select({
         listingId: listingImages.listingId,
         imageUrl: listingImages.imageUrl,
       })
       .from(listingImages)
-      .where(
-        and(
-          inArray(listingImages.listingId, listingIds),
-          eq(listingImages.orderIndex, 0),
-        ),
-      );
+      .where(inArray(listingImages.listingId, listingIds))
+      .orderBy(asc(listingImages.orderIndex));
 
     const firstImageByListing = new Map<string, string>();
     for (const img of allFirstImages) {
@@ -2230,7 +2349,7 @@ export class ListingDAL extends BaseDAL {
               distanceMiles: sql<number>`
                 ST_Distance(
                   ST_Point(${userAddress.longitude}::float, ${userAddress.latitude}::float)::geography,
-                  ST_Point(${userAddresses.longitude}::float, ${userAddresses.latitude}::float)::geography
+                  ${snappedOwnerPointSql()}
                 ) / 1609.34
               `.as("distance_miles"),
             })
@@ -2323,71 +2442,6 @@ export class ListingDAL extends BaseDAL {
     } catch (error) {
       this.handleError(error, "getRecentListingsNearUser");
     }
-  }
-
-  /**
-   * Check if listing has significant changes
-   * Compares old and new listing data
-   */
-  private hasSignificantChanges(
-    oldListing: CreateListingDTO | UpdateListingDTO,
-    newListing: CreateListingDTO | UpdateListingDTO,
-    oldImages?: Array<{ id: string; imageUrl: string; orderIndex: number }>,
-    newImages?: Array<{ id: string; imageUrl: string; orderIndex: number }>,
-  ): boolean {
-    // Check significant fields
-    const significantFields: Array<keyof CreateListingDTO> = [
-      "name",
-      "description",
-      "categoryId",
-      "condition",
-    ];
-
-    for (const field of significantFields) {
-      if (
-        oldListing[field] !== undefined &&
-        newListing[field] !== undefined &&
-        oldListing[field] !== newListing[field]
-      ) {
-        return true;
-      }
-    }
-
-    // Check pricing fields
-    const pricingFields: Array<keyof CreateListingDTO> = [
-      "dailyRate",
-      "weeklyRate",
-      "monthlyRate",
-    ];
-
-    for (const field of pricingFields) {
-      if (
-        oldListing[field] !== undefined &&
-        newListing[field] !== undefined &&
-        oldListing[field] !== newListing[field]
-      ) {
-        return true;
-      }
-    }
-
-    // Check image changes (count or order)
-    if (oldImages && newImages) {
-      if (oldImages.length !== newImages.length) {
-        return true;
-      }
-
-      // Check if order changed or any images differ
-      for (let i = 0; i < oldImages.length; i++) {
-        if (
-          oldImages[i].orderIndex !== newImages[i]?.orderIndex ||
-          oldImages[i].imageUrl !== newImages[i]?.imageUrl
-        ) {
-          return true;
-        }
-      }
-    }
-
-    return false;
   }
 
   // async toggleListingFavorite(userId: string, listingId: string): Promise<boolean> {

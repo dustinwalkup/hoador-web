@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import * as Sentry from "@sentry/nextjs";
+import Stripe from "stripe";
 import { SESSION_EXPIRED_MESSAGE } from "@/features/auth/constants";
 import {
   getCurrentUserId,
@@ -10,14 +11,30 @@ import {
 import { requireAdmin } from "@/features/auth/utils/guards";
 import { getClientIP, getUserAgent } from "@/lib/utils/request-context";
 import { getRequestContext } from "@/lib/logger";
+import { stripeErrorResponseMessage } from "@/services/stripe/payment-error-message";
 import {
   DALError,
   NotFoundError,
   ValidationError,
   ConflictError,
   ServiceBookingPaymentFailedError,
+  ConversationArchivedError,
+  NeedLimitReachedError,
+  RateLimitedError,
+  SubscriptionLimitReachedError,
+  CannotMessageSelfError,
+  RentalRequestNotPendingError,
+  RentalDatesUnavailableError,
+  CounterpartyUnavailableError,
+  BookingStartPassedError,
+  ServiceNotYetDueError,
+  VisibilityPrimaryLockedError,
+  isListingEligibilityError,
 } from "@/dal/errors";
 import { PaymentSetupRequiredError } from "@/features/payments/lib/errors";
+import { AccountDeletionBlockedError } from "@/features/users/lib/account-deletion-errors";
+import { ListingDeletionBlockedError } from "@/features/listings/lib/listing-deletion-errors";
+import { isDisputeError } from "@/features/disputes/lib/dispute-errors";
 import { setSentryUser } from "@/lib/sentry/user-context";
 
 /**
@@ -58,7 +75,28 @@ export function handleApiError(
     !(error instanceof NotFoundError) &&
     !(error instanceof ValidationError) &&
     !(error instanceof ConflictError) &&
-    !(error instanceof PaymentSetupRequiredError);
+    !(error instanceof ConversationArchivedError) &&
+    !(error instanceof ServiceNotYetDueError) &&
+    !(error instanceof RentalRequestNotPendingError) &&
+    !(error instanceof RentalDatesUnavailableError) &&
+    !(error instanceof CounterpartyUnavailableError) &&
+    !(error instanceof BookingStartPassedError) &&
+    !(error instanceof CannotMessageSelfError) &&
+    !(error instanceof VisibilityPrimaryLockedError) &&
+    !(error instanceof NeedLimitReachedError) &&
+    !(error instanceof RateLimitedError) &&
+    !(error instanceof SubscriptionLimitReachedError) &&
+    !(error instanceof PaymentSetupRequiredError) &&
+    !(error instanceof AccountDeletionBlockedError) &&
+    !(error instanceof ListingDeletionBlockedError) &&
+    // A declined card is an expected user outcome, not an incident — the
+    // curated message below is what the user needs; Sentry doesn't (ARCH-05).
+    !(error instanceof Stripe.errors.StripeCardError) &&
+    // A refused filing — window closed, rate limit hit, dispute already open —
+    // is an expected user outcome, not an incident (P-E13-3).
+    !isDisputeError(error) &&
+    // A listing that failed an eligibility (re-)check is an expected refusal (BIZ-08).
+    !isListingEligibilityError(error);
 
   if (shouldCaptureError) {
     const ctx = getRequestContext();
@@ -100,6 +138,91 @@ export function handleApiError(
     );
   }
 
+  // Before the generic ConflictError/DALError branches so the machine-readable
+  // `code` survives — mobile branches on it to offer "unarchive to reply"
+  // rather than parsing the message (its rule #8).
+  if (error instanceof ConversationArchivedError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof CannotMessageSelfError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof VisibilityPrimaryLockedError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof RentalRequestNotPendingError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof RentalDatesUnavailableError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof CounterpartyUnavailableError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof BookingStartPassedError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof ServiceNotYetDueError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  if (error instanceof NeedLimitReachedError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  // ARCH-07: durable per-key limits. `Retry-After` so a client can back off
+  // for the actual remaining window rather than guess.
+  if (error instanceof RateLimitedError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      {
+        status: error.statusCode,
+        headers: { "Retry-After": String(error.retryAfterSeconds) },
+      },
+    );
+  }
+
+  if (error instanceof SubscriptionLimitReachedError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
   if (error instanceof ConflictError) {
     return NextResponse.json(
       { error: error.message || "Conflict" },
@@ -111,6 +234,13 @@ export function handleApiError(
     return NextResponse.json(
       {
         error: error.message || "Payment failed",
+        // The class has carried this code since it was written and the body
+        // dropped it, so the only machine-readable signal was `paymentFailed`.
+        // Mobile derives `ApiError.code` from the `error` field when it is
+        // SCREAMING_SNAKE_CASE, which a human message never is — leaving the
+        // app to branch on prose, which its rule #8 forbids (mobile P-E9-6).
+        // `error` keeps the message so existing surfaces still render it.
+        code: error.code,
         paymentFailed: true,
       },
       { status: 400 },
@@ -131,10 +261,65 @@ export function handleApiError(
     );
   }
 
+  if (error instanceof AccountDeletionBlockedError) {
+    return NextResponse.json(
+      { error: error.code, blockers: error.details.blockers },
+      { status: error.statusCode },
+    );
+  }
+
+  // These are standalone `Error`s, not `DALError`s, so no earlier branch claims
+  // them — which is the point: `DISPUTE_ALREADY_EXISTS` used to be thrown as a
+  // `ConflictError` and lost its payload to the generic 409 branch above.
+  // `DISPUTE_ALREADY_EXISTS` carries the `disputeId`
+  // Req 19.1.3 needs to route to, and `DISPUTE_RATE_LIMITED` the counts Req
+  // 19.1.4 asks to be shown (P-E13-3). `error` stays the human message so the
+  // web hooks, which throw `new Error(body.error)`, keep rendering prose.
+  if (isDisputeError(error)) {
+    return NextResponse.json(
+      { error: error.message, code: error.code, ...error.details },
+      { status: error.statusCode },
+    );
+  }
+
+  // Standalone `Error`s like the dispute family above: the same `code` a quote
+  // endpoint returns as a blocker, re-raised at create/approve/accept (BIZ-08).
+  if (isListingEligibilityError(error)) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  // Same body shape as the account-deletion blocker above, deliberately: a
+  // client that already renders one blocker list renders this one unchanged.
+  if (error instanceof ListingDeletionBlockedError) {
+    return NextResponse.json(
+      { error: error.code, blockers: error.details.blockers },
+      { status: error.statusCode },
+    );
+  }
+
   if (error instanceof DALError) {
     return NextResponse.json(
       { error: error.message || "An error occurred" },
       { status: error.statusCode || 500 },
+    );
+  }
+
+  // ARCH-05: raw Stripe SDK errors (attach/set-default payment method, and
+  // any future direct-to-Stripe route that funnels its error here) can
+  // otherwise carry request/account detail in `.message`. Curated mapping
+  // already exists and is used elsewhere (rental-payments.ts) — reuse it.
+  if (error instanceof Stripe.errors.StripeError) {
+    const ctx = getRequestContext();
+    return NextResponse.json(
+      {
+        error: stripeErrorResponseMessage(error),
+        // Same as the generic 500 below: support can find the logged error.
+        ...(ctx?.requestId && { requestId: ctx.requestId }),
+      },
+      { status: 500 },
     );
   }
 
@@ -152,8 +337,16 @@ export function handleApiError(
       return NextResponse.json({ error: error.message }, { status: 401 });
     }
 
+    // Unclassified 500: could be a raw driver error from a route that
+    // queries `db` directly (availability route's `db.insert`) or an
+    // unwrapped Stripe error — both can carry SQL, params or account detail
+    // in `.message` (SEC-16). Already logged above; never in the body.
+    const ctx = getRequestContext();
     return NextResponse.json(
-      { error: error.message || "An unexpected error occurred" },
+      {
+        error: "An unexpected error occurred",
+        ...(ctx?.requestId && { requestId: ctx.requestId }),
+      },
       { status: 500 },
     );
   }
@@ -191,21 +384,95 @@ export function captureNonCriticalError(
   });
 }
 
+/** Options shared by the session-requiring route helpers. */
+export interface AuthGateOptions {
+  /**
+   * Let a suspended or inactive account through. Only for the few routes such
+   * a user still needs: reading their own status (`GET /api/profile`, which the
+   * mobile app routes to its "account isn't active" screen) and unsubscribing
+   * the device during the forced sign-out that follows. Verify any new use
+   * against the actual caller.
+   */
+  allowRestricted?: boolean;
+  /**
+   * Let a session whose email isn't verified yet through. Only for the routes
+   * an email signup calls from the verify-email step: reading its own status
+   * (`GET /api/profile`, which the mobile funnel routes on), unsubscribing the
+   * device on sign-out, and storing Apple tokens straight after a social
+   * sign-in. Verify any new use against the actual caller.
+   */
+  allowUnverifiedEmail?: boolean;
+}
+
+export type RestrictedAccountCode = "ACCOUNT_SUSPENDED" | "ACCOUNT_INACTIVE";
+
+/**
+ * Admin suspension (and self-deactivation, which also covers anonymized
+ * accounts) must stop the API, not just the web pages (SEC-01). The onboarding
+ * statuses stay unrestricted here: they are a funnel, not a sanction.
+ */
+function restrictedStatusCode(user: {
+  status?: string | null;
+}): RestrictedAccountCode | null {
+  if (user.status === "suspended") return "ACCOUNT_SUSPENDED";
+  if (user.status === "inactive") return "ACCOUNT_INACTIVE";
+  return null;
+}
+
+function restrictedAccountResponse(code: RestrictedAccountCode) {
+  return NextResponse.json(
+    { error: "This account is no longer active.", code },
+    { status: 403 },
+  );
+}
+
+/**
+ * A session exists from sign-up (`autoSignIn`), before the email is proven.
+ * The proxy used to bounce such sessions off `/api/*` as a side effect of its
+ * own session check; that check is gone (PERF-03), so the gate lives here.
+ * Only `emailVerified === false` counts: a social sign-in at
+ * `pending_verification` has a provider-verified email and is mid-funnel.
+ */
+function unverifiedEmailResponse(user: {
+  emailVerified?: boolean | null;
+}): NextResponse<{ error: string }> | null {
+  if (user.emailVerified !== false) return null;
+  return NextResponse.json(
+    { error: "Verify your email to continue.", code: "EMAIL_NOT_VERIFIED" },
+    { status: 403 },
+  );
+}
+
+/** The 403 an authenticated session is refused with, or null to proceed. */
+function authGateResponse(
+  user: { status?: string | null; emailVerified?: boolean | null },
+  options: AuthGateOptions,
+): NextResponse<{ error: string }> | null {
+  const code = !options.allowRestricted && restrictedStatusCode(user);
+  if (code) return restrictedAccountResponse(code);
+  if (!options.allowUnverifiedEmail) return unverifiedEmailResponse(user);
+  return null;
+}
+
 /**
  * Require authentication in API routes
- * Returns NextResponse with 401 if not authenticated, otherwise returns null
+ * Returns NextResponse with 401 if not authenticated, 403 if the account is
+ * suspended or inactive (unless `allowRestricted`) or its email is unverified
+ * (unless `allowUnverifiedEmail`), otherwise returns null
  */
-export async function requireAuthResponse(): Promise<NextResponse<{
+export async function requireAuthResponse(
+  options: AuthGateOptions = {},
+): Promise<NextResponse<{
   error: string;
 }> | null> {
-  const userId = await getCurrentUserId();
-  if (!userId) {
+  const result = await getAuthenticatedUser();
+  if (!result) {
     return NextResponse.json(
       { error: "Authentication required" },
       { status: 401 },
     );
   }
-  return null;
+  return authGateResponse(result.user, options);
 }
 
 /**
@@ -321,9 +588,13 @@ export { requireAdmin };
 
 /**
  * Get authenticated user with admin check for API routes
- * Returns NextResponse with 401 if not authenticated, otherwise returns user data
+ * Returns NextResponse with 401 if not authenticated, 403 if the account is
+ * suspended or inactive (unless `allowRestricted`) or its email is unverified
+ * (unless `allowUnverifiedEmail`), otherwise returns user data
  */
-export async function getAuthenticatedUserResponse(): Promise<
+export async function getAuthenticatedUserResponse(
+  options: AuthGateOptions = {},
+): Promise<
   | NextResponse<{ error: string }>
   | {
       user: NonNullable<Awaited<ReturnType<typeof getCurrentUser>>>;
@@ -338,5 +609,5 @@ export async function getAuthenticatedUserResponse(): Promise<
       { status: 401 },
     );
   }
-  return result;
+  return authGateResponse(result.user, options) ?? result;
 }

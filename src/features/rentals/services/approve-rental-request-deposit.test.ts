@@ -82,8 +82,13 @@ const mockPaymentCreate = vi.fn();
 const mockPaymentLifecycleCreate = vi.fn();
 const mockAuditLogCreate = vi.fn();
 const mockGetUserById = vi.fn();
+const mockIsActiveAccount = vi.fn().mockResolvedValue(true);
 
 vi.mock("@/dal", () => ({
+  communityDAL: {
+    isVisibleInCommunity: vi.fn().mockResolvedValue(true),
+    areMutuallyVisible: vi.fn().mockResolvedValue(true),
+  },
   rentalDAL: {
     getRentalRequestById: (...args: unknown[]) =>
       mockGetRentalRequestById(...args),
@@ -96,6 +101,7 @@ vi.mock("@/dal", () => ({
     updateRentalRequestPaymentMethod: (...args: unknown[]) =>
       mockUpdateRentalRequestPaymentMethod(...args),
     claimRentalRequestPaymentProcessing: vi.fn().mockResolvedValue(true),
+    reserveDatesForApproval: vi.fn().mockResolvedValue({ ok: true }),
     getApprovedRentalCountForRenter: (...args: unknown[]) =>
       mockGetApprovedRentalCountForRenter(...args),
     getAttributionContext: vi.fn().mockResolvedValue(null),
@@ -108,6 +114,7 @@ vi.mock("@/dal", () => ({
     isConnectOnboardingComplete: (...args: unknown[]) =>
       mockIsConnectOnboardingComplete(...args),
     getUserById: (...args: unknown[]) => mockGetUserById(...args),
+    isActiveAccount: (...args: unknown[]) => mockIsActiveAccount(...args),
   },
   paymentDAL: {
     createPayment: (...args: unknown[]) => mockPaymentCreate(...args),
@@ -139,6 +146,11 @@ function buildRentalRequest() {
     listingId: "listing-1",
     listingName: "Power Drill",
     listingImageUrl: null,
+    listingStatus: "available",
+    listingIsActive: true,
+    listingApprovalStatus: "approved",
+    listingCommunityId: "community-1",
+
     renterId,
     ownerId,
     ownerName: "Owner Name",

@@ -8,7 +8,12 @@ import {
   notifyRequesterListingLive,
   closeNeedsFulfilledByBooking,
 } from "../neighborhood-needs-service";
-import { ValidationError, ForbiddenError, ConflictError } from "@/dal/errors";
+import {
+  ValidationError,
+  ForbiddenError,
+  ConflictError,
+  NeedLimitReachedError,
+} from "@/dal/errors";
 
 // ── mock DAL singletons ───────────────────────────────────────────────────────
 
@@ -28,7 +33,12 @@ const mockLinkListing = vi.fn();
 const mockGetListingCategories = vi.fn();
 const mockListCategories = vi.fn();
 const mockSendNotification = vi.fn();
+const mockGetPostingCounts = vi.fn();
+const mockBulkCreate = vi.fn();
+const mockGetPushTargets = vi.fn();
+const mockBroadcastPush = vi.fn();
 const mockCaptureError = vi.fn();
+const mockGetUserById = vi.fn();
 const mockAfter = vi.fn((fn: () => Promise<void>) => fn());
 // Captures the fire-and-forget after() callback so tests can await the fan-out.
 let afterPromise: Promise<void> | undefined;
@@ -57,9 +67,19 @@ vi.mock("@/dal", () => ({
     findOpenNeedsLinkedToListing: (...a: unknown[]) =>
       mockFindOpenNeedsLinkedToListing(...a),
     linkListing: (...a: unknown[]) => mockLinkListing(...a),
+    getPostingCounts: (...a: unknown[]) => mockGetPostingCounts(...a),
+  },
+  notificationsDAL: {
+    bulkCreateForVisibleCommunity: (...a: unknown[]) => mockBulkCreate(...a),
+  },
+  pushSubscriptionDAL: {
+    getPushTargetsInCommunity: (...a: unknown[]) => mockGetPushTargets(...a),
   },
   serviceListingDAL: {
     listCategories: (...a: unknown[]) => mockListCategories(...a),
+  },
+  userDAL: {
+    getUserById: (...a: unknown[]) => mockGetUserById(...a),
   },
 }));
 
@@ -69,6 +89,10 @@ vi.mock("next/server", () => ({
 
 vi.mock("@/features/notifications/utils/send-notification", () => ({
   sendNotification: (...a: unknown[]) => mockSendNotification(...a),
+}));
+
+vi.mock("@/features/notifications/lib/push-service", () => ({
+  broadcastPush: (...a: unknown[]) => mockBroadcastPush(...a),
 }));
 
 vi.mock("@/lib/api/route-helpers", () => ({
@@ -117,6 +141,7 @@ const CLOSED_NEED = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockSendNotification.mockResolvedValue({ inApp: true });
+  mockGetUserById.mockResolvedValue({ firstName: "Sarah", lastName: "Lee" });
   mockAfter.mockImplementation((fn: () => Promise<void>) => {
     afterPromise = fn();
     return afterPromise;
@@ -127,6 +152,10 @@ beforeEach(() => {
     "user-3",
   ]);
   mockIsVisibleInCommunity.mockResolvedValue(true);
+  mockGetPostingCounts.mockResolvedValue({ open: 0, recent: 0 });
+  mockBulkCreate.mockResolvedValue(2);
+  mockGetPushTargets.mockResolvedValue([]);
+  mockBroadcastPush.mockResolvedValue(undefined);
 });
 
 // =============================================================================
@@ -184,7 +213,9 @@ describe("createNeed", () => {
     expect(result).toEqual(OPEN_NEED);
   });
 
-  it("fan-out excludes the creator", async () => {
+  // PERF-02: one INSERT … SELECT and one push-target join, not a
+  // `sendNotification` per member.
+  it("fan-out writes every visible member's in-app row in one call, creator excluded", async () => {
     mockGetPrimary.mockResolvedValue(PRIMARY);
     mockGetListingCategories.mockResolvedValue([RENTAL_CAT]);
     mockCreateNeed.mockResolvedValue(OPEN_NEED);
@@ -192,11 +223,89 @@ describe("createNeed", () => {
     await createNeed("user-1", input);
     await afterPromise; // fan-out runs in after(); wait for it to settle
 
-    const calls = mockSendNotification.mock.calls;
-    const recipientIds = calls.map((c) => (c[0] as { userId: string }).userId);
-    expect(recipientIds).not.toContain("user-1");
-    expect(recipientIds).toContain("user-2");
-    expect(recipientIds).toContain("user-3");
+    expect(mockBulkCreate).toHaveBeenCalledTimes(1);
+    expect(mockBulkCreate).toHaveBeenCalledWith({
+      communityId: "comm-1",
+      excludeUserId: "user-1",
+      // SETTINGS-004: only members whose home community the poster can see.
+      posterId: "user-1",
+      type: "neighborhood_need_created",
+      title: "New need",
+      message: 'Sarah Lee is looking for an item: "Need a drill"',
+      // `linkUrl` rides in `data`, exactly as `sendNotification` wrote it.
+      data: {
+        needId: "need-1",
+        needType: "rental",
+        linkUrl: expect.stringMatching(/\/dashboard\/needs\/need-1$/),
+      },
+    });
+    expect(mockSendNotification).not.toHaveBeenCalled();
+  });
+
+  // TERMINOLOGY-GUIDELINES §3.3: a need is a post, not a request; its types
+  // read Item / Service; and a poster with no name is "A neighbor", which is
+  // also what a failed lookup degrades to rather than failing the fan-out.
+  it("names a service need's type, and falls back to 'A neighbor' when the poster can't be named", async () => {
+    mockGetPrimary.mockResolvedValue(PRIMARY);
+    mockListCategories.mockResolvedValue([{ id: "cat-1", name: "Cleaning" }]);
+    mockCreateNeed.mockResolvedValue({ ...OPEN_NEED, type: "service" });
+    mockGetUserById.mockRejectedValue(new Error("User not found"));
+
+    await createNeed("user-1", { ...input, type: "service" });
+    await afterPromise;
+
+    expect(mockBulkCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "New need",
+        message: 'A neighbor is looking for a service: "Need a drill"',
+      }),
+    );
+  });
+
+  it("pushes to the targets the DAL returns, in one broadcast", async () => {
+    mockGetPrimary.mockResolvedValue(PRIMARY);
+    mockGetListingCategories.mockResolvedValue([RENTAL_CAT]);
+    mockCreateNeed.mockResolvedValue(OPEN_NEED);
+    const targets = [
+      { id: "sub-2", userId: "user-2", platform: "ios", token: "tok-2" },
+    ];
+    mockGetPushTargets.mockResolvedValue(targets);
+
+    await createNeed("user-1", input);
+    await afterPromise;
+
+    expect(mockGetPushTargets).toHaveBeenCalledWith({
+      communityId: "comm-1",
+      excludeUserId: "user-1",
+      posterId: "user-1",
+      category: "neighborhood_needs",
+    });
+    expect(mockBroadcastPush).toHaveBeenCalledTimes(1);
+    const [sentTo, payload] = mockBroadcastPush.mock.calls[0];
+    expect(sentTo).toBe(targets);
+    // Reference ids only: the allowlisted payload `sendNotification` built.
+    expect(payload).toEqual({
+      title: "New need",
+      body: 'Sarah Lee is looking for an item: "Need a drill"',
+      linkUrl: expect.stringMatching(/\/dashboard\/needs\/need-1$/),
+      data: { type: "neighborhood_need_created", needId: "need-1" },
+    });
+  });
+
+  it("a push failure is captured and leaves the in-app rows in place", async () => {
+    mockGetPrimary.mockResolvedValue(PRIMARY);
+    mockGetListingCategories.mockResolvedValue([RENTAL_CAT]);
+    mockCreateNeed.mockResolvedValue(OPEN_NEED);
+    mockGetPushTargets.mockRejectedValue(new Error("db down"));
+
+    await createNeed("user-1", input);
+    await afterPromise;
+
+    expect(mockBulkCreate).toHaveBeenCalledTimes(1);
+    expect(mockCaptureError).toHaveBeenCalledWith(expect.any(Error), {
+      route: "/api/needs",
+      action: "fanOutNewNeed.push",
+    });
   });
 
   it("fan-out is skipped entirely when the creator is not visible in the community", async () => {
@@ -210,8 +319,47 @@ describe("createNeed", () => {
     await createNeed("user-1", input);
     await afterPromise; // let the fan-out short-circuit settle
 
-    expect(mockGetUserIdsVisibleInCommunity).not.toHaveBeenCalled();
-    expect(mockSendNotification).not.toHaveBeenCalled();
+    expect(mockBulkCreate).not.toHaveBeenCalled();
+    expect(mockGetPushTargets).not.toHaveBeenCalled();
+    expect(mockBroadcastPush).not.toHaveBeenCalled();
+  });
+
+  // SEC-15: every post notifies the poster's whole network.
+  describe("posting limits", () => {
+    beforeEach(() => {
+      mockGetPrimary.mockResolvedValue(PRIMARY);
+      mockGetListingCategories.mockResolvedValue([RENTAL_CAT]);
+      mockCreateNeed.mockResolvedValue(OPEN_NEED);
+    });
+
+    it.each([
+      ["5 open needs", { open: 5, recent: 5 }],
+      ["10 posts in the last day", { open: 0, recent: 10 }],
+    ])("refuses a post at %s, before inserting", async (_label, counts) => {
+      mockGetPostingCounts.mockResolvedValue(counts);
+
+      const error = await createNeed("user-1", input).catch((e) => e);
+
+      expect(error).toBeInstanceOf(NeedLimitReachedError);
+      expect(error.code).toBe("NEED_LIMIT_REACHED");
+      expect(error.statusCode).toBe(429);
+      expect(mockCreateNeed).not.toHaveBeenCalled();
+      expect(mockAfter).not.toHaveBeenCalled();
+    });
+
+    it("allows a post just under both limits, counting the last 24 hours", async () => {
+      mockGetPostingCounts.mockResolvedValue({ open: 4, recent: 9 });
+      const before = Date.now();
+
+      await createNeed("user-1", input);
+
+      expect(mockCreateNeed).toHaveBeenCalledTimes(1);
+      const [userId, since] = mockGetPostingCounts.mock.calls[0];
+      expect(userId).toBe("user-1");
+      const windowMs = before - (since as Date).getTime();
+      expect(windowMs).toBeGreaterThanOrEqual(24 * 60 * 60 * 1000 - 1000);
+      expect(windowMs).toBeLessThanOrEqual(24 * 60 * 60 * 1000 + 1000);
+    });
   });
 
   it("validates service category against service_listing_categories", async () => {
@@ -355,10 +503,45 @@ describe("closeNeed", () => {
 // =============================================================================
 
 describe("deleteNeed", () => {
-  it("throws ForbiddenError for non-admin", async () => {
+  // P-E13-4 / Req 20.1.3. This used to throw `ForbiddenError` for *every*
+  // non-admin, before it had even looked up the need — so the creator could
+  // edit and close their own need but not delete it.
+  it("lets the creator soft-delete their own need", async () => {
+    mockGetNeedByIdIncludingDeleted.mockResolvedValue(OPEN_NEED);
+    mockSoftDeleteNeed.mockResolvedValue(undefined);
+
+    await deleteNeed("need-1", { userId: "user-1", isAdmin: false });
+
+    expect(mockSoftDeleteNeed).toHaveBeenCalledWith("need-1");
+  });
+
+  it("throws ForbiddenError for a signed-in non-owner", async () => {
+    mockGetNeedByIdIncludingDeleted.mockResolvedValue(OPEN_NEED);
+
+    await expect(
+      deleteNeed("need-1", { userId: "user-someone-else", isAdmin: false }),
+    ).rejects.toThrow(ForbiddenError);
+    expect(mockSoftDeleteNeed).not.toHaveBeenCalled();
+  });
+
+  it("throws ForbiddenError when no actor id is supplied", async () => {
+    mockGetNeedByIdIncludingDeleted.mockResolvedValue(OPEN_NEED);
+
     await expect(deleteNeed("need-1", { isAdmin: false })).rejects.toThrow(
       ForbiddenError,
     );
+    expect(mockSoftDeleteNeed).not.toHaveBeenCalled();
+  });
+
+  it("is a no-op when the creator deletes an already-deleted need", async () => {
+    mockGetNeedByIdIncludingDeleted.mockResolvedValue({
+      ...OPEN_NEED,
+      deletedAt: new Date(),
+    });
+
+    await deleteNeed("need-1", { userId: "user-1", isAdmin: false });
+
+    expect(mockSoftDeleteNeed).not.toHaveBeenCalled();
   });
 
   it("calls softDeleteNeed for admin", async () => {
@@ -485,6 +668,8 @@ describe("notifyRequesterListingLive", () => {
       expect.objectContaining({
         userId: "user-1",
         type: "neighborhood_need_listing_created",
+        title: "A listing was created for your need",
+        message: "A new listing has been created for your need.",
         linkUrl: expect.stringContaining("listings/listing-1"),
       }),
     );
@@ -501,6 +686,7 @@ describe("notifyRequesterListingLive", () => {
 
     expect(mockSendNotification).toHaveBeenCalledWith(
       expect.objectContaining({
+        message: "A new service listing has been created for your need.",
         linkUrl: expect.stringContaining("services/listings/svc-1"),
       }),
     );

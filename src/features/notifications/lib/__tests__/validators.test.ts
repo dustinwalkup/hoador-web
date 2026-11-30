@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   subscribeBodySchema,
+  webSubscribeBodySchema,
   unsubscribeBodySchema,
   patchPreferencesBodySchema,
 } from "../validators";
@@ -17,8 +18,12 @@ describe("subscribeBodySchema", () => {
     expect(result.data).toEqual({ ...valid, expirationTime: undefined });
   });
 
+  // `subscribeBodySchema` became a web|native union when native push landed
+  // (Requirement 2.2.1), so `expirationTime` is no longer on the union type.
+  // These two assert the web branch specifically — parsing still goes through
+  // the union above.
   it("accepts optional expirationTime as number", () => {
-    const result = subscribeBodySchema.safeParse({
+    const result = webSubscribeBodySchema.safeParse({
       ...valid,
       expirationTime: 1234567890,
     });
@@ -27,7 +32,7 @@ describe("subscribeBodySchema", () => {
   });
 
   it("accepts expirationTime as null", () => {
-    const result = subscribeBodySchema.safeParse({
+    const result = webSubscribeBodySchema.safeParse({
       ...valid,
       expirationTime: null,
     });
@@ -80,6 +85,36 @@ describe("subscribeBodySchema", () => {
 
   it("rejects non-object body", () => {
     expect(subscribeBodySchema.safeParse("string").success).toBe(false);
+  });
+});
+
+// SEC-13: `/api/push/test` POSTs to every stored endpoint, so an arbitrary URL
+// would make it an HTTPS reflector. Only the real push services are accepted.
+describe("webSubscribeBodySchema — endpoint host allow-list", () => {
+  const keys = { p256dh: "BNcRdreALRF...", auth: "tBHItq..." };
+
+  it.each([
+    "https://fcm.googleapis.com/fcm/send/abc123",
+    "https://android.googleapis.com/gcm/send/abc123",
+    "https://updates.push.services.mozilla.com/wpush/v2/abc123",
+    "https://web.push.apple.com/QGx0abc123",
+    "https://wns2-par02p.notify.windows.com/w/?token=abc123",
+  ])("accepts %s", (endpoint) => {
+    expect(webSubscribeBodySchema.safeParse({ endpoint, keys }).success).toBe(
+      true,
+    );
+  });
+
+  it.each([
+    ["plain http", "http://fcm.googleapis.com/fcm/send/abc123"],
+    ["an unlisted host", "https://victim.example.com/anything"],
+    ["a lookalike suffix", "https://fcm.googleapis.com.evil.example/x"],
+    ["a lookalike prefix", "https://evilfcm.googleapis.com/x"],
+    ["not a URL", "fcm.googleapis.com/fcm/send/abc123"],
+  ])("rejects %s", (_label, endpoint) => {
+    expect(webSubscribeBodySchema.safeParse({ endpoint, keys }).success).toBe(
+      false,
+    );
   });
 });
 

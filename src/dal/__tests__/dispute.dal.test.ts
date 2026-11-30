@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { DisputeDAL } from "../dispute.dal";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { DisputeDAL, EVIDENCE_WINDOW_MS } from "../dispute.dal";
 import { NotFoundError, ValidationError } from "../errors";
 import { db } from "@/db/db";
 import { mockDispute } from "@/test/fixtures/disputes";
@@ -115,13 +115,13 @@ describe("DisputeDAL", () => {
       const valuesCall = mockValues.mock.calls[0][0];
       expect(valuesCall.evidenceDeadline).toBeInstanceOf(Date);
       const deadline = valuesCall.evidenceDeadline as Date;
-      const expectedDeadline = new Date(beforeCreate);
-      expectedDeadline.setDate(expectedDeadline.getDate() + 7);
+      // A fixed 7 x 24h, not 7 calendar days: `setDate(+7)` across a DST
+      // change is an hour off, which failed this the week before Nov 1.
       expect(deadline.getTime()).toBeGreaterThanOrEqual(
-        expectedDeadline.getTime() - 1000,
+        beforeCreate.getTime() + EVIDENCE_WINDOW_MS,
       );
       expect(deadline.getTime()).toBeLessThanOrEqual(
-        afterCreate.getTime() + 7 * 24 * 60 * 60 * 1000 + 1000,
+        afterCreate.getTime() + EVIDENCE_WINDOW_MS,
       );
     });
 
@@ -402,6 +402,50 @@ describe("DisputeDAL", () => {
       expect(result.status).toBe("under_review");
     });
 
+    // P-E13-9: the deadline was set once at filing, so a request after day 7
+    // began already expired, and the new cron would have closed it at once.
+    describe("evidence window (P-E13-9)", () => {
+      function captureSet(status: DisputeStatus) {
+        const updated = { ...mockDispute, status };
+        const mockSet = vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            returning: vi.fn().mockResolvedValue([updated]),
+          }),
+        });
+        vi.mocked(db.update).mockReturnValue({ set: mockSet } as any);
+        vi.mocked(db.query.disputes.findFirst).mockResolvedValue(
+          updated as any,
+        );
+        return mockSet;
+      }
+
+      it("starts a fresh 7-day window, and clears the extension, on every evidence request", async () => {
+        const mockSet = captureSet("evidence_requested");
+        const before = Date.now();
+
+        await disputeDAL.updateState("dispute-123", "evidence_requested");
+
+        const values = mockSet.mock.calls[0][0];
+        const window = values.evidenceDeadline.getTime() - before;
+        expect(window).toBeGreaterThanOrEqual(7 * 24 * 60 * 60 * 1000);
+        expect(window).toBeLessThan(7 * 24 * 60 * 60 * 1000 + 5_000);
+        expect(values.additionalEvidenceDeadline).toBeNull();
+      });
+
+      it.each(["open", "under_review", "closed"] as const)(
+        "leaves the deadlines alone on a move to %s",
+        async (status) => {
+          const mockSet = captureSet(status);
+
+          await disputeDAL.updateState("dispute-123", status);
+
+          const values = mockSet.mock.calls[0][0];
+          expect(values).not.toHaveProperty("evidenceDeadline");
+          expect(values).not.toHaveProperty("additionalEvidenceDeadline");
+        },
+      );
+    });
+
     it("should throw NotFoundError when dispute not found", async () => {
       // Arrange
       const mockReturning = vi.fn().mockResolvedValue([]);
@@ -555,6 +599,42 @@ describe("DisputeDAL", () => {
 
       // Assert
       expect(result.withinLimits).toBe(false);
+    });
+  });
+
+  // HOA-124: a rental dispute (pre-return) can be filed once the pickup day has
+  // STARTED in Central (`pickupInstant`), the instant every other "has the
+  // rental day begun" rule uses. A mobile-stored day (00:00 in the column) used
+  // to open at 7pm Central the evening before.
+  describe("validateFilingWindowUnified — opens at the start of the pickup day", () => {
+    const at = (now: string) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(now));
+      vi.mocked(db.query.rentals.findFirst).mockResolvedValue({
+        id: "rental-1",
+        startDate: new Date(2026, 9, 27),
+        returnConfirmedAt: null,
+      } as never);
+    };
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("is closed at 8pm Central the evening before (01:00 UTC Oct 27)", async () => {
+      at("2026-10-27T01:00:00Z");
+
+      const result = await disputeDAL.validateFilingWindowUnified("rental-1");
+
+      expect(result.valid).toBe(false);
+      expect(result.message).toMatch(/before the rental start date/i);
+    });
+
+    it("opens at Central midnight (05:00 UTC Oct 27)", async () => {
+      at("2026-10-27T05:00:00Z");
+
+      expect(
+        (await disputeDAL.validateFilingWindowUnified("rental-1")).valid,
+      ).toBe(true);
     });
   });
 

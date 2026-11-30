@@ -89,6 +89,21 @@ export const serviceBookings = pgTable(
     hours: numeric("hours", { precision: 4, scale: 2 }),
     notes: text("notes"),
     declineReason: text("decline_reason"),
+    /**
+     * When the provider accepted (and the client was charged), and when the
+     * provider declined. Added 2026-08-31 (mobile P-E9-4) for parity with the
+     * rental side's `approvedAt`/`deniedAt`, which have existed since that
+     * schema was written — services were simply missed. Without these the
+     * booking Timeline (mobile Req 5.7.6) cannot date the one transition a
+     * service booking turns on.
+     *
+     * Nullable by nature: only one of them is ever set, and neither is for a
+     * booking still pending. Rows predating the migration were backfilled from
+     * `updated_at`, which APPROXIMATES the transition (it is the time of the
+     * last write of any kind); rows written after it are exact.
+     */
+    acceptedAt: timestamp("accepted_at"),
+    declinedAt: timestamp("declined_at"),
     servicePrice: numeric("service_price", {
       precision: 10,
       scale: 2,
@@ -108,7 +123,15 @@ export const serviceBookings = pgTable(
     cancelledBy: text("cancelled_by").references(() => user.id),
     cancellationReason: text("cancellation_reason"),
     completedAt: timestamp("completed_at"),
-    /** Stripe payment method id chosen at booking time (used when provider accepts). */
+    /**
+     * The Stripe payment method this booking will be, or was, charged on.
+     *
+     * Written at booking time with the client's choice, and **overwritten with
+     * the card that failed** whenever a charge attempt fails (F12, 2026-09-01)
+     * — which is what the retry guard in `acceptBooking` compares against. The
+     * booking-time choice has no reader once a charge has failed, because the
+     * retry deliberately falls back to the client's current default.
+     */
     selectedPaymentMethodId: varchar("selected_payment_method_id", {
       length: 255,
     }),

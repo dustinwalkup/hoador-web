@@ -8,6 +8,7 @@ import { createOwnerTransfer } from "@/services/stripe/payout";
 import { sendOpsAlert } from "@/features/notifications/lib/ops-alerts";
 import { captureNonCriticalError } from "@/lib/api/route-helpers";
 import { getLogger } from "@/lib/logger";
+import { pickupInstant } from "@/features/rentals/lib/cancellation-eligibility";
 
 export interface BatchResult {
   processedCount: number;
@@ -58,6 +59,27 @@ export class PaymentLifecycleService {
       }
 
       try {
+        // Only a transfer that is due (`pending`) or already done (`completed`)
+        // can end in a completed payout. `frozen` means a dispute still owns
+        // this money (a state-route "resolve" used to leave it that way), and
+        // `processing`/`failed` need a human. Checked BEFORE the deposit
+        // release so a frozen dispute's deposit is not let go either (BIZ-05).
+        const transferStatus = rental.lifecycle.ownerTransferStatus;
+        if (transferStatus !== "pending" && transferStatus !== "completed") {
+          await paymentLifecycleDAL.updatePayoutStatus(
+            rental.rentalId,
+            "failed",
+          );
+          await sendOpsAlert({
+            event: "payout_skipped_transfer_not_pending",
+            rentalId: rental.rentalId,
+            message: `ownerTransferStatus is '${transferStatus}', not 'pending' — refusing to mark payout completed`,
+            sendEmailAlert: true,
+          });
+          failureCount++;
+          continue;
+        }
+
         // Step 1: Release deposit hold if held
         if (rental.lifecycle.depositHoldStatus === "held") {
           const depositAuthId = rental.securityDepositAuthId;
@@ -172,7 +194,8 @@ export class PaymentLifecycleService {
           );
         }
 
-        // Both operations succeeded
+        // Both operations succeeded: the transfer was sent just now, or had
+        // already completed before this run.
         await paymentLifecycleDAL.updatePayoutStatus(
           rental.rentalId,
           "completed",
@@ -230,10 +253,30 @@ export class PaymentLifecycleService {
     let failureCount = 0;
 
     for (const rental of eligible) {
+      // Claim before any write (CONC-10). The eligible list is a snapshot:
+      // the renter may have cancelled since, or an overlapping run taken the
+      // row. Every write below is conditional on the claim still being ours.
+      const claimed = await paymentLifecycleDAL.claimForDepositHold(
+        rental.rentalId,
+      );
+      if (!claimed) {
+        getLogger().info(
+          { rentalId: rental.rentalId },
+          "Deposit hold no longer scheduled — skipping (CONC-10)",
+        );
+        continue;
+      }
+
       if (!rental.renterStripeCustomerId) {
         getLogger().error(
           { rentalId: rental.rentalId },
           "Renter has no Stripe customer ID — skipping deposit hold",
+        );
+        // Hand the row back so the next run sees it, as before the claim.
+        await paymentLifecycleDAL.updateDepositHoldStatus(
+          rental.rentalId,
+          "scheduled",
+          { fromStatus: "placing" },
         );
         failureCount++;
         continue;
@@ -278,6 +321,7 @@ export class PaymentLifecycleService {
         await paymentLifecycleDAL.updateDepositHoldStatus(
           rental.rentalId,
           "failed",
+          { fromStatus: "placing" },
         );
         failureCount++;
         continue;
@@ -297,74 +341,68 @@ export class PaymentLifecycleService {
       });
 
       if (holdResult.success) {
-        // Update lifecycle and rental with the auth ID
-        await paymentLifecycleDAL.updateDepositHoldStatus(
+        const kept = await PaymentLifecycleService.finalizePlacedHold(
           rental.rentalId,
-          "held",
-          { depositHoldPlacedAt: new Date() },
+          holdResult.paymentIntentId,
         );
-
-        // Update the rentals table with the security deposit auth ID
-        const { db } = await import("@/db/db");
-        const { rentals } = await import("@/db/schemas/rentals.schema");
-        const { eq } = await import("drizzle-orm");
-        await db
-          .update(rentals)
-          .set({ securityDepositAuthId: holdResult.paymentIntentId })
-          .where(eq(rentals.id, rental.rentalId));
-
-        successCount++;
+        if (kept) successCount++;
+        else failureCount++;
       } else {
-        const previousStatus = rental.lifecycle.depositHoldStatus;
-        await paymentLifecycleDAL.updateDepositHoldStatus(
+        const stillOurs = await paymentLifecycleDAL.updateDepositHoldStatus(
           rental.rentalId,
           "failed",
+          { fromStatus: "placing" },
         );
+        // A cancel took the row mid-flight: there is no hold, and nobody to
+        // tell about one.
+        if (!stillOurs) {
+          failureCount++;
+          continue;
+        }
 
-        // Only notify on first failure (not on retries where status was already "failed")
-        if (previousStatus !== "failed") {
-          try {
-            const { sendNotification } =
-              await import("@/features/notifications/utils/send-notification");
+        // The cron only sees `scheduled` rows, so this is always the first
+        // failure: tell both parties once. Re-attempts are the renter's retry.
+        try {
+          const { sendNotification } =
+            await import("@/features/notifications/utils/send-notification");
 
+          await sendNotification({
+            userId: rental.renterId,
+            type: "payment_failed",
+            title: "Security Deposit Hold Failed",
+            message:
+              "The security deposit hold could not be placed. Please verify or update your payment method.",
+            data: { rentalId: rental.rentalId },
+            linkUrl: "/dashboard/profile/payments",
+            category: "payments",
+          }).catch((err) =>
+            captureNonCriticalError(err, {
+              route: "cron/schedule-deposit-holds",
+              action: "notify_renter_deposit_failed",
+            }),
+          );
+
+          if (rental.ownerId) {
             await sendNotification({
-              userId: rental.renterId,
+              userId: rental.ownerId,
               type: "payment_failed",
-              title: "Security Deposit Hold Failed",
+              title: "Deposit Hold Not Placed",
               message:
-                "The security deposit hold could not be placed. Please verify or update your payment method.",
+                "The security deposit hold could not be placed for an upcoming rental. The rental is proceeding without deposit protection.",
               data: { rentalId: rental.rentalId },
-              linkUrl: "/dashboard/profile/payments",
               category: "payments",
             }).catch((err) =>
               captureNonCriticalError(err, {
                 route: "cron/schedule-deposit-holds",
-                action: "notify_renter_deposit_failed",
+                action: "notify_owner_deposit_failed",
               }),
             );
-
-            if (rental.ownerId) {
-              await sendNotification({
-                userId: rental.ownerId,
-                type: "payment_failed",
-                title: "Deposit Hold Not Placed",
-                message:
-                  "The security deposit hold could not be placed for an upcoming rental. The rental is proceeding without deposit protection.",
-                data: { rentalId: rental.rentalId },
-                category: "payments",
-              }).catch((err) =>
-                captureNonCriticalError(err, {
-                  route: "cron/schedule-deposit-holds",
-                  action: "notify_owner_deposit_failed",
-                }),
-              );
-            }
-          } catch (notifyError) {
-            captureNonCriticalError(notifyError, {
-              route: "cron/schedule-deposit-holds",
-              action: "deposit_failure_notifications",
-            });
           }
+        } catch (notifyError) {
+          captureNonCriticalError(notifyError, {
+            route: "cron/schedule-deposit-holds",
+            action: "deposit_failure_notifications",
+          });
         }
 
         // Ops escalation
@@ -481,6 +519,56 @@ export class PaymentLifecycleService {
   }
 
   /**
+   * Record a hold that was just placed from a `placing` claim (CONC-10).
+   *
+   * The auth id goes on the rental first, so any reader that sees `held` can
+   * always find the hold to release. Then `placing → held` as a
+   * compare-and-swap. If that loses, a cancel took the row while Stripe was
+   * placing the hold. Nothing else will ever release it, so release it here
+   * and tell ops.
+   *
+   * @returns true when the hold stands, false when it was released.
+   */
+  private static async finalizePlacedHold(
+    rentalId: string,
+    paymentIntentId: string,
+  ): Promise<boolean> {
+    const { db } = await import("@/db/db");
+    const { rentals } = await import("@/db/schemas/rentals.schema");
+    const { eq } = await import("drizzle-orm");
+    await db
+      .update(rentals)
+      .set({ securityDepositAuthId: paymentIntentId })
+      .where(eq(rentals.id, rentalId));
+
+    const held = await paymentLifecycleDAL.updateDepositHoldStatus(
+      rentalId,
+      "held",
+      { depositHoldPlacedAt: new Date(), fromStatus: "placing" },
+    );
+    if (held) return true;
+
+    const { error: releaseError } = await tryCatch(
+      releaseDepositHold(paymentIntentId),
+    );
+    await sendOpsAlert({
+      event: releaseError
+        ? "deposit_hold_race_release_failed"
+        : "deposit_hold_released_after_race",
+      rentalId,
+      message: releaseError
+        ? `A deposit hold (PaymentIntent ${paymentIntentId}) was placed on a rental that changed state mid-placement (likely cancelled), and releasing it failed — release it manually: ${
+            releaseError instanceof Error
+              ? releaseError.message
+              : String(releaseError)
+          }`
+        : `A deposit hold (PaymentIntent ${paymentIntentId}) was placed on a rental that changed state mid-placement (likely cancelled); it was released.`,
+      sendEmailAlert: Boolean(releaseError),
+    });
+    return false;
+  }
+
+  /**
    * Retry a failed deposit hold for a rental.
    * Called by the renter after updating their payment method.
    */
@@ -508,7 +596,10 @@ export class PaymentLifecycleService {
       return { success: false, error: "Deposit hold is not in a failed state" };
     }
 
-    if (new Date(rentalRequest.startDate) <= new Date()) {
+    // Started = the pickup day has begun in Central (`pickupInstant`), not the
+    // raw stored instant, which for a mobile-stored day is 7pm Central the
+    // evening before (HOA-124).
+    if (pickupInstant(new Date(rentalRequest.startDate)) <= new Date()) {
       return { success: false, error: "Rental has already started" };
     }
 
@@ -525,31 +616,30 @@ export class PaymentLifecycleService {
       return { success: false, error: "No payment account found" };
     }
 
-    let paymentMethodId = rentalRequest.paymentMethodId;
-    if (!paymentMethodId) {
-      const { PAYMENT_SERVER_INSTANCE } =
-        await import("@/services/stripe/server");
-      const { data: customer } = await tryCatch(
-        PAYMENT_SERVER_INSTANCE.customers.retrieve(
-          renterRecord.stripeCustomerId,
-        ),
-      );
-      if (customer && !("deleted" in customer && customer.deleted)) {
-        const defaultPm =
-          typeof customer.invoice_settings?.default_payment_method === "string"
-            ? customer.invoice_settings.default_payment_method
-            : customer.invoice_settings?.default_payment_method?.id;
-        if (defaultPm) {
-          paymentMethodId = defaultPm;
-        } else {
-          const { data: methods } = await tryCatch(
-            PAYMENT_SERVER_INSTANCE.paymentMethods.list({
-              customer: renterRecord.stripeCustomerId,
-              type: "card",
-            }),
-          );
-          paymentMethodId = methods?.data?.[0]?.id ?? null;
-        }
+    // Use the renter's current default card, never the stored one: the stored
+    // card is the one whose hold just failed, and the renter is told to update
+    // their card before retrying.
+    let paymentMethodId: string | null = null;
+    const { PAYMENT_SERVER_INSTANCE } =
+      await import("@/services/stripe/server");
+    const { data: customer } = await tryCatch(
+      PAYMENT_SERVER_INSTANCE.customers.retrieve(renterRecord.stripeCustomerId),
+    );
+    if (customer && !("deleted" in customer && customer.deleted)) {
+      const defaultPm =
+        typeof customer.invoice_settings?.default_payment_method === "string"
+          ? customer.invoice_settings.default_payment_method
+          : customer.invoice_settings?.default_payment_method?.id;
+      if (defaultPm) {
+        paymentMethodId = defaultPm;
+      } else {
+        const { data: methods } = await tryCatch(
+          PAYMENT_SERVER_INSTANCE.paymentMethods.list({
+            customer: renterRecord.stripeCustomerId,
+            type: "card",
+          }),
+        );
+        paymentMethodId = methods?.data?.[0]?.id ?? null;
       }
     }
 
@@ -558,6 +648,15 @@ export class PaymentLifecycleService {
         success: false,
         error: "No payment method found. Please add a payment method first.",
       };
+    }
+
+    // The read above answers the ordinary "not failed" case with a clear
+    // message; the claim is what stops a second concurrent retry (e.g. on a
+    // different card, so a different idempotency key) or a racing cancel
+    // (CONC-10). Taken last, so no early return above strands a `placing` row.
+    const claimed = await paymentLifecycleDAL.claimForDepositHold(rental.id);
+    if (!claimed) {
+      return { success: false, error: "Deposit hold is not in a failed state" };
     }
 
     const holdResult = await placeDepositHold({
@@ -571,22 +670,47 @@ export class PaymentLifecycleService {
         listingId: rentalRequest.listingId,
         renterId: rentalRequest.renterId,
       },
+      // Card-scoped: a retry on a new card gets a fresh key, while a double
+      // tap resolves the same card and key, so Stripe places only one hold.
+      idempotencyKey: `deposit-hold-${rental.id}-${paymentMethodId}`,
     });
 
     if (holdResult.success) {
-      await paymentLifecycleDAL.updateDepositHoldStatus(rental.id, "held", {
-        depositHoldPlacedAt: new Date(),
-      });
+      const kept = await PaymentLifecycleService.finalizePlacedHold(
+        rental.id,
+        holdResult.paymentIntentId,
+      );
+      if (!kept) {
+        return {
+          success: false,
+          error: "This rental changed while the deposit was being placed.",
+        };
+      }
 
-      const { rentals } = await import("@/db/schemas/rentals.schema");
-      await db
-        .update(rentals)
-        .set({ securityDepositAuthId: holdResult.paymentIntentId })
-        .where(eq(rentals.id, rental.id));
+      // Record the card now holding the deposit. The hold is already placed,
+      // so a failure here must not fail the retry.
+      if (paymentMethodId !== rentalRequest.paymentMethodId) {
+        const { error: pmWriteError } = await tryCatch(
+          rentalDAL.updateRentalRequestPaymentMethod(
+            rentalRequest.id,
+            paymentMethodId,
+          ),
+        );
+        if (pmWriteError) {
+          captureNonCriticalError(pmWriteError, {
+            route: "PaymentLifecycleService.retryDepositHold",
+            action: "record_deposit_payment_method",
+          });
+        }
+      }
 
       return { success: true };
     }
 
+    // Hand the claim back so the renter can retry again.
+    await paymentLifecycleDAL.updateDepositHoldStatus(rental.id, "failed", {
+      fromStatus: "placing",
+    });
     return {
       success: false,
       error: holdResult.error || "Failed to place deposit hold",

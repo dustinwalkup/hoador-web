@@ -69,6 +69,7 @@ const RENTAL_ROW = {
 
 const SERVICE_ROW = {
   id: "svc-1",
+  status: "pending",
   requesterId: "requester-1",
   providerId: "provider-1",
   listingId: "svc-listing-1",
@@ -137,7 +138,14 @@ describe("expirePendingBookings", () => {
     expect(renterCall?.message).not.toMatch(/Stripe|payout|connect/i);
 
     const ownerCall = calls.find((c) => c.userId === "owner-1");
-    expect(ownerCall?.message).not.toMatch(/Set up your payout account/);
+    // The owner never made the request: it is named as the rental request it
+    // was, not "your pending request" (TERMINOLOGY-GUIDELINES §3.1).
+    expect(ownerCall).toMatchObject({
+      title: "Rental request expired",
+      message:
+        "The rental request for Power Washer expired without a response.",
+    });
+    expect(ownerCall?.message).not.toMatch(/Set up payouts/);
     expect(ownerCall?.linkUrl).toBe("/dashboard/rental/rental-1");
 
     expect(logGatingEventMock).not.toHaveBeenCalled();
@@ -152,7 +160,9 @@ describe("expirePendingBookings", () => {
     const ownerCall = sendNotificationMock.mock.calls
       .map((c) => c[0])
       .find((c) => c.userId === "owner-1");
-    expect(ownerCall?.message).toContain("Set up your payout account");
+    expect(ownerCall?.message).toContain(
+      "Set up payouts so you can accept future rental requests",
+    );
     expect(ownerCall?.linkUrl).toBe("/dashboard/payments/earnings-and-payouts");
 
     expect(logGatingEventMock).toHaveBeenCalledWith(
@@ -244,6 +254,25 @@ describe("expirePendingBookings", () => {
     expect(renterCall?.message).not.toMatch(/Stripe|payout|connect/i);
   });
 
+  // BIZ-09: the provider did answer a payment_failed booking; the card is
+  // what failed, so neither side is told the provider went quiet.
+  it("tells both parties a card-failed booking expired on its payment", async () => {
+    findPendingExpiredServiceMock.mockResolvedValue([
+      { ...SERVICE_ROW, status: "payment_failed" },
+    ]);
+    getUserByIdMock.mockResolvedValue(VERIFIED_USER);
+
+    const result = await expirePendingBookings();
+
+    expect(result.expiredCount).toBe(1);
+    const calls = sendNotificationMock.mock.calls.map((c) => c[0]);
+    const requesterCall = calls.find((c) => c.userId === "requester-1");
+    const providerCall = calls.find((c) => c.userId === "provider-1");
+    expect(requesterCall?.message).toContain("payment didn't go through");
+    expect(requesterCall?.message).not.toContain("did not respond");
+    expect(providerCall?.message).toContain("payment never went through");
+  });
+
   it("logs soft-prompt gating event for service bookings when provider is not payout-ready", async () => {
     findPendingExpiredServiceMock.mockResolvedValue([SERVICE_ROW]);
     getUserByIdMock.mockResolvedValue(PENDING_USER);
@@ -263,7 +292,10 @@ describe("expirePendingBookings", () => {
     const providerCall = sendNotificationMock.mock.calls
       .map((c) => c[0])
       .find((c) => c.userId === "provider-1");
-    expect(providerCall?.message).toContain("Set up your payout account");
+    expect(providerCall?.title).toBe("Booking request expired");
+    expect(providerCall?.message).toContain(
+      "Set up payouts so you can accept future booking requests",
+    );
     expect(providerCall?.linkUrl).toBe(
       "/dashboard/payments/earnings-and-payouts",
     );

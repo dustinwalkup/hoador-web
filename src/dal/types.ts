@@ -44,7 +44,8 @@ export interface UpdateUserDTO {
   lastName?: string;
   phone?: string;
   bio?: string;
-  profileImageUrl?: string;
+  /** `null` clears the avatar (DELETE /api/profile/upload). */
+  profileImageUrl?: string | null;
   stripeCustomerId?: string;
   status?:
     | "pending_verification"
@@ -170,6 +171,9 @@ export interface UserProfile extends Omit<
   | "lastLoginAt"
   | "lastActiveAt"
   | "twoFactorEnabled"
+  // Internal account-deletion marker (task 2.6) — not part of the user-facing
+  // profile projection.
+  | "anonymizedAt"
 > {
   stats: UserStats;
   preferences: PreferencesDB | null;
@@ -255,6 +259,8 @@ export interface ListingDetails {
   monthlyRate?: number;
   securityDeposit: number;
   status: string;
+  /** false once the owner archives it. Owner-only in the detail response. */
+  isActive: boolean;
   specifications: Record<string, any>;
   instructions?: string;
   safetyNotes?: string;
@@ -357,8 +363,21 @@ export interface RentalDetails {
 export interface ConversationSummary {
   id: string;
   otherUser: {
+    /**
+     * Composed from `first_name`/`last_name`, falling back to better-auth's
+     * `name` and then a neutral label — never the literal `"null null"` a
+     * template literal produced for profile-less social sign-ups (P-E11-2).
+     */
     id: string;
     name: string;
+    /**
+     * Raw parts, so a client can compose its own label. Optional so existing
+     * client-side literals (optimistic updates, fixtures) still satisfy the
+     * type — the API always sends them.
+     */
+    firstName?: string | null;
+    lastName?: string | null;
+    /** `profile_image_url`, then better-auth `image`, then null. */
     avatar: string | null;
     initials: string;
   };
@@ -376,7 +395,10 @@ export interface ConversationDetails {
   id: string;
   otherUser: {
     id: string;
+    /** See `ConversationSummary.otherUser.name`. */
     name: string;
+    firstName?: string | null;
+    lastName?: string | null;
     avatar: string | null;
     initials: string;
   };
@@ -386,6 +408,8 @@ export interface ConversationDetails {
     time: Date;
     sender: "me" | "them";
     senderName: string;
+    /** `profile_image_url`, then better-auth `image`, then null. */
+    senderAvatar?: string | null;
     listingId?: string | null;
     listingName?: string | null;
     /** HOA service listing (`service_listings.id` / `title`). */
@@ -394,6 +418,12 @@ export interface ConversationDetails {
   }>;
   unread: boolean;
   archived: boolean;
+  /**
+   * Whether messages older than the returned window exist — the thread read is
+   * paginated (newest `limit`, default 50, oldest-first). Optional so existing
+   * client-side literals still satisfy the type; the API always sends it.
+   */
+  hasMore?: boolean;
 }
 
 // Review-related types for listing approval workflow
@@ -465,6 +495,13 @@ export interface CurrentDocumentVersion {
 
 export interface DocumentVersionsMap {
   [documentId: string]: CurrentDocumentVersion;
+}
+
+/** One acceptance, reduced to what a user-facing read may show. */
+export interface LegalAcceptanceSummary {
+  documentId: string;
+  version: string;
+  acceptedAt: Date;
 }
 
 export interface LegalAcceptance {
@@ -640,7 +677,8 @@ export interface DisputeWithRelations {
     stripeTransferId: string | null;
     status: FinancialOperationStatus;
     errorMessage: string | null;
-    performedBy: string;
+    /** Null once the admin who performed it has been deleted (DB-01). */
+    performedBy: string | null;
     performedAt: Date;
   }>;
 }
@@ -668,6 +706,15 @@ export interface RateLimitResult {
 export interface TimeWindowValidationResult {
   valid: boolean;
   message?: string;
+  /**
+   * When the window closes, when there is one.
+   *
+   * Absent on the "not open yet" branch (a rental before its start date), which
+   * has an *opening* time but no deadline. Added for P-E13-3 so
+   * `DISPUTE_WINDOW_CLOSED` can tell the client which deadline it missed rather
+   * than only that it missed one.
+   */
+  deadline?: Date;
 }
 
 export interface EvidenceDeadlineResult {

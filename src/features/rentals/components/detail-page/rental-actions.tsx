@@ -12,6 +12,7 @@ import {
   PlayCircle,
   AlertTriangle,
   Star,
+  Loader2,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ import { TimeWindowValidation } from "@/features/disputes/lib/time-window-valida
 import { ReviewFormDialog } from "@/features/reviews/components/review-form-dialog";
 import { PayoutSetupRequiredDialog } from "@/features/payments/components/payout-setup-required-dialog";
 import type { OnboardingStatus } from "@/features/payments/lib/payout-readiness";
+import { useAgreementRefresh } from "@/hooks/use-agreement-refresh";
 
 interface RentalActionsProps {
   rentalDetails: RentalActionsInfo;
@@ -42,7 +44,28 @@ interface RentalActionsProps {
   activeDispute?: DisputeWithRelations | null;
   canReview?: boolean;
   ownerOnboardingStatus?: OnboardingStatus;
+  /**
+   * When the pickup day starts in Central (`pickupInstant`), ISO, computed on
+   * the server. The browser cannot derive it from `startDate`: a stored day
+   * arrives as the instant it parses to, which for a mobile-stored day is 7pm
+   * Central the evening before (HOA-124). Falls back to `startDate` if absent.
+   */
+  disputeOpensAt?: string;
+  /**
+   * Whether `rentalAgreementUrl` is this rental's own generated PDF (`false`:
+   * the generic terms the server falls back to). Just after approval the page
+   * waits for the generated one (Flow 6). Absent: nothing to wait for.
+   */
+  rentalAgreementGenerated?: boolean;
 }
+
+/** The statuses that come after an approval, when the generated agreement is due. */
+const APPROVED_STATUSES = new Set([
+  "approved",
+  "active",
+  "overdue",
+  "completed",
+]);
 
 export function RentalActions({
   rentalDetails,
@@ -53,14 +76,13 @@ export function RentalActions({
   activeDispute,
   canReview: canReviewProp,
   ownerOnboardingStatus,
+  disputeOpensAt,
+  rentalAgreementGenerated,
 }: RentalActionsProps) {
   const router = useRouter();
   const [showCancelDialog, setShowCancelDialog] = useState(false);
   const [showCancelApprovedDialog, setShowCancelApprovedDialog] =
     useState(false);
-  const [cancelApprovedRole, setCancelApprovedRole] = useState<
-    "renter" | "owner"
-  >("renter");
   const [showApproveDialog, setShowApproveDialog] = useState(false);
   const [showPayoutSetupDialog, setShowPayoutSetupDialog] = useState(false);
   const [showDeclineDialog, setShowDeclineDialog] = useState(false);
@@ -72,7 +94,9 @@ export function RentalActions({
   const [showReviewDialog, setShowReviewDialog] = useState(false);
   const [canReview, setCanReview] = useState(canReviewProp ?? false);
 
-  const startDate = new Date(rentalDetails.startDate);
+  // The rental's start as an instant: the server's start of the pickup day,
+  // which is when a dispute (and the no-show reasons) open.
+  const startDate = new Date(disputeOpensAt ?? rentalDetails.startDate);
   const returnConfirmedAt = rentalDetails.returnConfirmedAt
     ? new Date(rentalDetails.returnConfirmedAt)
     : null;
@@ -106,6 +130,16 @@ export function RentalActions({
     router.refresh(); // RSC detail page (see above); intentional
   };
 
+  // Just approved, the rental's own agreement is still being generated: the
+  // page refreshes itself until it lands, and the button says so meanwhile
+  // rather than opening the generic terms as this rental's agreement.
+  const { preparing: preparingAgreement } = useAgreementRefresh({
+    acceptedAt: APPROVED_STATUSES.has(rentalDetails.status)
+      ? rentalDetails.approvedAt
+      : null,
+    ready: rentalAgreementGenerated !== false,
+  });
+
   const handleDownloadRentalAgreement = () => {
     if (rentalAgreementUrl) {
       // Open in new tab - browser will handle PDF download/display
@@ -137,10 +171,7 @@ export function RentalActions({
               <Button
                 variant="destructive"
                 className="w-full"
-                onClick={() => {
-                  setCancelApprovedRole("renter");
-                  setShowCancelApprovedDialog(true);
-                }}
+                onClick={() => setShowCancelApprovedDialog(true)}
               >
                 <XCircle className="mr-2 h-4 w-4" />
                 Cancel Rental
@@ -208,10 +239,7 @@ export function RentalActions({
               <Button
                 variant="destructive"
                 className="w-full"
-                onClick={() => {
-                  setCancelApprovedRole("owner");
-                  setShowCancelApprovedDialog(true);
-                }}
+                onClick={() => setShowCancelApprovedDialog(true)}
               >
                 <XCircle className="mr-2 h-4 w-4" />
                 Cancel Rental
@@ -267,10 +295,19 @@ export function RentalActions({
           variant="outline"
           className="w-full bg-transparent"
           onClick={handleDownloadRentalAgreement}
-          disabled={!rentalAgreementUrl}
+          disabled={!rentalAgreementUrl || preparingAgreement}
         >
-          <ExternalLink className="mr-2 h-4 w-4" />
-          Rental Agreement
+          {preparingAgreement ? (
+            <>
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              Preparing rental agreement…
+            </>
+          ) : (
+            <>
+              <ExternalLink className="mr-2 h-4 w-4" />
+              Rental Agreement
+            </>
+          )}
         </Button>
       </CardContent>
 
@@ -289,8 +326,6 @@ export function RentalActions({
         onOpenChange={setShowCancelApprovedDialog}
         requestId={rentalDetails.id}
         listingName={rentalDetails.listingName}
-        startDate={rentalDetails.startDate}
-        role={cancelApprovedRole}
         onSuccess={handleRentalStatusChanged}
       />
 
@@ -331,6 +366,7 @@ export function RentalActions({
         listingName={rentalDetails.listingName}
         currentPickupInstructions={rentalDetails.pickupInstructions}
         currentReturnInstructions={rentalDetails.returnInstructions}
+        deliveryRequested={rentalDetails.deliveryRequested}
         onSuccess={handleInstructionsUpdated}
       />
 

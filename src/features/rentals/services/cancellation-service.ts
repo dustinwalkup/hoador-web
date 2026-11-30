@@ -5,7 +5,12 @@ import {
   userDAL,
   auditLogDAL,
 } from "@/dal";
-import { NotFoundError, ForbiddenError, ValidationError } from "@/dal/errors";
+import {
+  ConflictError,
+  NotFoundError,
+  ForbiddenError,
+  ValidationError,
+} from "@/dal/errors";
 import type { CancellationReason } from "@/dal/types";
 import { processRefund } from "@/services/stripe/refund";
 import { createOwnerTransfer } from "@/services/stripe/payout";
@@ -19,6 +24,7 @@ import {
   calculateOwnerCancellationRefund,
   calculateNoShowRefund,
 } from "./refund-calculations";
+import { assessCancellation } from "@/features/rentals/lib/cancellation-eligibility";
 
 export type { RefundCalculation } from "./refund-calculations";
 export {
@@ -94,6 +100,7 @@ export async function cancelPendingRequest(
       rentalId: rentalRequestId,
       cancelledBy: "renter",
       cancellationReason: "Cancelled by renter",
+      stage: "request",
     });
   }
 }
@@ -118,7 +125,7 @@ export async function cancelApprovedRental(
     );
   }
   if (ctx.status !== "approved") {
-    throw new ValidationError("Rental is not in approved status", "status");
+    throw new ValidationError("This rental isn't confirmed", "status");
   }
   const now = new Date();
 
@@ -146,66 +153,95 @@ export async function cancelApprovedRental(
   if (!ctx.rentalChargeId || !ctx.paymentId) {
     return { success: false, error: "Missing payment or charge data" };
   }
-  if (ctx.paymentStatus === "refunded") {
-    return {
-      success: true,
-      refundAmount: calc.refundAmountCents / 100,
-      ownerTransferAmount:
-        calc.ownerTransferAmountCents > 0
-          ? calc.ownerTransferAmountCents / 100
-          : undefined,
-    };
+  // Refunded by another path (a Stripe-side refund, or a pre-CONC-02 cancel
+  // that refunded and then died before its status write) while the row still
+  // reads `approved`. Finish the transition below without refunding again.
+  const alreadyRefunded = ctx.paymentStatus === "refunded";
+
+  // Point of no return. Claim the cancellation atomically BEFORE any money
+  // moves: if the owner's `start` (or a second cancel) won the race, nothing
+  // has been refunded or transferred yet (CONC-02). A failure after this
+  // point leaves the rental cancelled for ops to reconcile — never an
+  // `approved` rental whose charge is already refunded.
+  const cancellationReason: CancellationReason =
+    cancelledBy === "renter" ? "renter_cancellation" : "owner_cancellation";
+  try {
+    await rentalDAL.cancelApprovedRental(
+      rentalRequestId,
+      userId,
+      cancellationReason,
+      context.reason ?? null,
+    );
+  } catch (error) {
+    // A lost claim on an already-refunded rental is a double-submit whose
+    // other half finished the job — same answer as before this fix.
+    if (error instanceof ConflictError && alreadyRefunded) {
+      return {
+        success: true,
+        refundAmount: calc.refundAmountCents / 100,
+      };
+    }
+    throw error;
   }
 
-  const refundResult = await processRefund({
-    rentalId: ctx.rentalId,
-    chargeId: ctx.rentalChargeId,
-    refundAmountCents: calc.refundAmountCents,
-    reason: calc.refundReason,
-  });
+  let refundFailedError: string | null = null;
+  if (!alreadyRefunded) {
+    const refundResult = await processRefund({
+      rentalId: ctx.rentalId,
+      chargeId: ctx.rentalChargeId,
+      refundAmountCents: calc.refundAmountCents,
+      reason: calc.refundReason,
+    });
 
-  if (!refundResult.success) {
-    return { success: false, error: refundResult.error };
-  }
-
-  const refundedAt = new Date();
-  await paymentDAL.recordRefund(ctx.paymentId, {
-    refundedAt,
-    refundAmount: (calc.refundAmountCents / 100).toFixed(2),
-    refundReason: calc.refundReason,
-  });
-
-  const depositStatus = ctx.depositHoldStatus;
-  let depositReleaseFailed = false;
-  if (depositStatus === "held" && ctx.securityDepositAuthId) {
-    try {
-      await releaseDepositHold(ctx.securityDepositAuthId);
-      await paymentLifecycleDAL.updateDepositHoldStatus(
-        ctx.rentalId,
-        "released",
-        {
-          depositReleasedAt: new Date(),
-        },
-      );
-    } catch {
-      depositReleaseFailed = true;
-      await paymentLifecycleDAL.updateDepositHoldStatus(
-        ctx.rentalId,
-        "release_failed",
-      );
+    if (refundResult.success) {
+      await paymentDAL.recordRefund(ctx.paymentId, {
+        refundedAt: new Date(),
+        refundAmount: (calc.refundAmountCents / 100).toFixed(2),
+        refundReason: calc.refundReason,
+      });
+    } else {
+      // The rental is already cancelled and cannot be cancelled again, so a
+      // retry from the client is impossible — ops has to refund by hand.
+      refundFailedError = refundResult.error;
       await sendOpsAlert({
-        event: "deposit_release_failed_on_cancel",
+        event: "refund_failed_on_cancel",
         rentalId: ctx.rentalId,
-        message: "Deposit hold release failed during cancellation",
+        message: `Rental cancelled but refund failed: ${refundResult.error}`,
+        metadata: {
+          rentalRequestId,
+          refundAmount: calc.refundAmountCents / 100,
+        },
         sendEmailAlert: true,
       });
     }
-  } else if (depositStatus === "scheduled") {
-    await paymentLifecycleDAL.updateDepositHoldStatus(ctx.rentalId, "released");
   }
 
+  const depositReleaseFailed = await settleDepositOnCancel(ctx, {
+    event: "deposit_release_failed_on_cancel",
+    message: "Deposit hold release failed during cancellation",
+  });
+
   let ownerTransferAmountDollars: number | undefined;
-  if (calc.ownerTransferAmountCents > 0 && ctx.ownerConnectedAccountId) {
+  if (
+    alreadyRefunded &&
+    calc.ownerTransferAmountCents > 0 &&
+    ctx.ownerConnectedAccountId
+  ) {
+    // We don't know how much the out-of-band refund returned. A
+    // `source_transaction` transfer is not reduced by a refund, so paying the
+    // owner's share here could be platform-funded — leave it to ops.
+    await sendOpsAlert({
+      event: "owner_transfer_skipped_prior_refund",
+      rentalId: ctx.rentalId,
+      message:
+        "Cancelled an approved rental whose charge was already refunded — owner share not transferred; review manually",
+      metadata: {
+        rentalRequestId,
+        ownerTransferAmount: calc.ownerTransferAmountCents / 100,
+      },
+      sendEmailAlert: true,
+    });
+  } else if (calc.ownerTransferAmountCents > 0 && ctx.ownerConnectedAccountId) {
     const transferResult = await createOwnerTransfer({
       rentalId: ctx.rentalId,
       rentalRequestId: ctx.rentalRequestId,
@@ -237,15 +273,6 @@ export async function cancelApprovedRental(
       });
     }
   }
-
-  const cancellationReason: CancellationReason =
-    cancelledBy === "renter" ? "renter_cancellation" : "owner_cancellation";
-  await rentalDAL.cancelApprovedRental(
-    rentalRequestId,
-    userId,
-    cancellationReason,
-    context.reason ?? null,
-  );
 
   await paymentLifecycleDAL.markCancelled(ctx.rentalId, {
     ...(depositReleaseFailed ? {} : { depositHoldStatus: "released" as const }),
@@ -299,6 +326,7 @@ export async function cancelApprovedRental(
       rentalId: rentalRequestId,
       cancelledBy: "renter",
       cancellationReason: "Renter cancelled",
+      stage: "rental",
     });
   }
   if (cancelledBy === "owner" && renterUser) {
@@ -310,15 +338,22 @@ export async function cancelApprovedRental(
       rentalId: rentalRequestId,
       cancelledBy: "owner",
       cancellationReason: "Owner cancelled",
+      stage: "rental",
     });
   }
 
-  if (renterUser) {
+  if (renterUser && !refundFailedError) {
     await sendNotification({
       userId: renterUser.id,
       type: "payment_refunded",
       title: "Refund Processed",
-      message: `Your refund of $${(calc.refundAmountCents / 100).toFixed(2)} has been processed for ${ctx.listingName}.`,
+      // ⚠️ NO AMOUNT IN THIS MESSAGE. `sendNotification` passes `message`
+      // straight into `buildPushPayload` as the push BODY, so anything here
+      // reaches a lock screen — and mobile Req 2.2.3/18.2.4 bars financial
+      // amounts from a push. There is no in-app/push split to exploit: it is
+      // both or neither. The notification's job is to bring the user to the
+      // screen that has the number, which is server-authoritative.
+      message: `Your refund for ${ctx.listingName} has been processed. Open the rental to see the amount.`,
       data: {
         rentalId: ctx.rentalId,
         rentalRequestId,
@@ -326,6 +361,14 @@ export async function cancelApprovedRental(
       },
       linkUrl: `${process.env.NEXT_PUBLIC_APP_URL || "https://hoador-web.vercel.app"}/dashboard/rental/${rentalRequestId}`,
     });
+  }
+
+  if (refundFailedError) {
+    return {
+      success: false,
+      error:
+        "Your rental was cancelled, but the refund could not be processed. Our team has been notified and will complete it.",
+    };
   }
 
   return {
@@ -352,6 +395,12 @@ export async function applyNoShow(
   if (ctx.status === "cancelled") {
     throw new ValidationError("Rental is already cancelled", "status");
   }
+  if (ctx.status !== "approved") {
+    throw new ValidationError(
+      "Only confirmed rentals can have a no-show applied",
+      "status",
+    );
+  }
   if (ctx.paymentStatus === "refunded") {
     throw new ValidationError("Payment is already refunded", "paymentStatus");
   }
@@ -368,6 +417,15 @@ export async function applyNoShow(
     return { success: false, error: "Missing payment or charge data" };
   }
 
+  // Claim before any money moves — same reasoning as cancelApprovedRental
+  // (CONC-02). A lost claim throws ConflictError (409) with nothing refunded.
+  const cancellationReason: CancellationReason = noShowType;
+  await rentalDAL.cancelApprovedRental(
+    rentalRequestId,
+    opsUserId,
+    cancellationReason,
+  );
+
   const refundResult = await processRefund({
     rentalId: ctx.rentalId,
     chargeId: ctx.rentalChargeId,
@@ -375,44 +433,31 @@ export async function applyNoShow(
     reason: calc.refundReason,
   });
 
-  if (!refundResult.success) {
-    return { success: false, error: refundResult.error };
+  let refundFailedError: string | null = null;
+  if (refundResult.success) {
+    await paymentDAL.recordRefund(ctx.paymentId, {
+      refundedAt: new Date(),
+      refundAmount: (calc.refundAmountCents / 100).toFixed(2),
+      refundReason: calc.refundReason,
+    });
+  } else {
+    refundFailedError = refundResult.error;
+    await sendOpsAlert({
+      event: "refund_failed_no_show",
+      rentalId: ctx.rentalId,
+      message: `No-show applied but refund failed: ${refundResult.error}`,
+      metadata: {
+        rentalRequestId,
+        refundAmount: calc.refundAmountCents / 100,
+      },
+      sendEmailAlert: true,
+    });
   }
 
-  await paymentDAL.recordRefund(ctx.paymentId, {
-    refundedAt: new Date(),
-    refundAmount: (calc.refundAmountCents / 100).toFixed(2),
-    refundReason: calc.refundReason,
+  const depositReleaseFailed = await settleDepositOnCancel(ctx, {
+    event: "deposit_release_failed_no_show",
+    message: "Deposit release failed during no-show processing",
   });
-
-  const depositStatus = ctx.depositHoldStatus;
-  let depositReleaseFailed = false;
-  if (depositStatus === "held" && ctx.securityDepositAuthId) {
-    try {
-      await releaseDepositHold(ctx.securityDepositAuthId);
-      await paymentLifecycleDAL.updateDepositHoldStatus(
-        ctx.rentalId,
-        "released",
-        {
-          depositReleasedAt: new Date(),
-        },
-      );
-    } catch {
-      depositReleaseFailed = true;
-      await paymentLifecycleDAL.updateDepositHoldStatus(
-        ctx.rentalId,
-        "release_failed",
-      );
-      await sendOpsAlert({
-        event: "deposit_release_failed_no_show",
-        rentalId: ctx.rentalId,
-        message: "Deposit release failed during no-show processing",
-        sendEmailAlert: true,
-      });
-    }
-  } else if (depositStatus === "scheduled") {
-    await paymentLifecycleDAL.updateDepositHoldStatus(ctx.rentalId, "released");
-  }
 
   let ownerTransferAmountDollars: number | undefined;
   if (
@@ -452,13 +497,6 @@ export async function applyNoShow(
     }
   }
 
-  const cancellationReason: CancellationReason = noShowType;
-  await rentalDAL.cancelApprovedRental(
-    rentalRequestId,
-    opsUserId,
-    cancellationReason,
-  );
-
   await paymentLifecycleDAL.markCancelled(ctx.rentalId, {
     ...(depositReleaseFailed ? {} : { depositHoldStatus: "released" as const }),
     ...(ownerTransferAmountDollars != null
@@ -481,6 +519,13 @@ export async function applyNoShow(
     metadata: { rentalRequestId, refundAmount: calc.refundAmountCents / 100 },
     sendEmailAlert: true,
   });
+
+  if (refundFailedError) {
+    return {
+      success: false,
+      error: `No-show applied and the rental is cancelled, but the refund failed: ${refundFailedError}`,
+    };
+  }
 
   return {
     success: true,
@@ -507,34 +552,96 @@ export async function cancelRental(
     throw new NotFoundError("Rental request", rentalRequestId);
   }
 
-  const isRenter = request.renterId === userId;
-  const isOwner = request.ownerId === userId;
-  if (!isRenter && !isOwner) {
-    throw new ForbiddenError("You are not authorized to cancel this rental");
+  // The same assessment `GET /api/rentals/[id]/cancellation-preview` runs, so
+  // the tier a renter is shown before confirming and the rule applied when they
+  // do are one implementation rather than two that agree today (mobile D-E8A-3).
+  const eligibility = assessCancellation(request, userId);
+
+  if (!eligibility.canCancel) {
+    // Authorization failures stay 403 and state failures stay 400 — the codes
+    // carry that distinction so the mapping lives in one place.
+    if (
+      eligibility.code === "NOT_A_PARTY" ||
+      eligibility.code === "OWNER_MUST_DECLINE"
+    ) {
+      throw new ForbiddenError(eligibility.message);
+    }
+    throw new ValidationError(eligibility.message, "status");
   }
 
-  if (request.status === "pending") {
-    if (!isRenter) {
-      throw new ForbiddenError("Only the renter can cancel a pending request");
-    }
+  if (eligibility.path === "pending") {
     await cancelPendingRequest(rentalRequestId, userId, context);
     return { success: true };
   }
 
-  if (request.status === "approved") {
-    const cancelledBy = isRenter ? "renter" : "owner";
-    return cancelApprovedRental(rentalRequestId, userId, cancelledBy, context);
-  }
-
-  if (request.status === "active") {
-    throw new ValidationError(
-      "Cancellation not allowed for active rentals",
-      "status",
-    );
-  }
-
-  throw new ValidationError(
-    "Rental cannot be cancelled in its current status",
-    "status",
+  return cancelApprovedRental(
+    rentalRequestId,
+    userId,
+    eligibility.cancelledBy,
+    context,
   );
+}
+
+/**
+ * Release or cancel the rental's security deposit as part of a cancellation.
+ *
+ * `ctx` was read before the refund, so its deposit status can be stale. The
+ * cron or a renter's retry may have claimed a `scheduled` hold (`placing`) or
+ * even placed it since (CONC-10). So a not-yet-held deposit is moved to
+ * `released` by compare-and-swap. A placer still in flight then loses its own
+ * finalize write and releases the hold it placed. If the swap loses, the hold
+ * landed after `ctx` was read, and it is released here like any held deposit.
+ *
+ * @returns true when a live hold could not be released (ops are alerted and
+ *   the row is left `release_failed`).
+ */
+async function settleDepositOnCancel(
+  ctx: {
+    rentalId: string;
+    depositHoldStatus: string | null;
+    securityDepositAuthId: string | null;
+  },
+  failureAlert: { event: string; message: string },
+): Promise<boolean> {
+  let status = ctx.depositHoldStatus;
+  let authId = ctx.securityDepositAuthId;
+
+  if (status === "scheduled" || status === "placing") {
+    const released = await paymentLifecycleDAL.updateDepositHoldStatus(
+      ctx.rentalId,
+      "released",
+      { fromStatus: ["scheduled", "placing"] },
+    );
+    if (released) return false;
+
+    const fresh = await paymentLifecycleDAL.getDepositHoldState(ctx.rentalId);
+    status = fresh?.depositHoldStatus ?? null;
+    authId = fresh?.securityDepositAuthId ?? null;
+  }
+
+  if (status !== "held" || !authId) return false;
+
+  try {
+    await releaseDepositHold(authId);
+    await paymentLifecycleDAL.updateDepositHoldStatus(
+      ctx.rentalId,
+      "released",
+      {
+        depositReleasedAt: new Date(),
+      },
+    );
+    return false;
+  } catch {
+    await paymentLifecycleDAL.updateDepositHoldStatus(
+      ctx.rentalId,
+      "release_failed",
+    );
+    await sendOpsAlert({
+      event: failureAlert.event,
+      rentalId: ctx.rentalId,
+      message: failureAlert.message,
+      sendEmailAlert: true,
+    });
+    return true;
+  }
 }

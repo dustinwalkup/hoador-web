@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { withRequestLogging } from "@/lib/api/with-request-logging";
 import { tryCatch } from "@walkup/walkup-utils";
-import { userDAL } from "@/dal";
+import { userDAL, communityDAL } from "@/dal";
 import { trackActivity } from "@/features/activity/lib/track-activity";
 import { updateProfileApiSchema } from "@/features/users/lib/profile.schema";
+import { isOwnProfileImagePath } from "@/features/users/lib/profile-image";
 import {
   handleApiError,
   parseFormData,
@@ -18,12 +19,41 @@ import {
  */
 async function getHandler() {
   try {
-    const authResult = await getAuthenticatedUserResponse();
+    // A suspended/inactive account must still read its own status: the mobile
+    // app routes on it to its "account isn't active" screen, and a 403 here
+    // would strand it on a retry loop instead (SEC-01). Same for an email
+    // signup that hasn't verified yet: `emailVerified` is what sends it to
+    // verify-email. PATCH stays gated.
+    const authResult = await getAuthenticatedUserResponse({
+      allowRestricted: true,
+      allowUnverifiedEmail: true,
+    });
     if (authResult instanceof NextResponse) return authResult;
     const { userId } = authResult;
 
     const user = await userDAL.getUserById(userId);
-    return NextResponse.json(user);
+    // D-E4-4: surface the primary community's residency verification so the mobile
+    // "Verification pending" badge (Req 4.3.4) has a source. Additive + null-safe —
+    // web clients ignore it; no DAL/schema change.
+    //
+    // `primaryCommunityId` rides along on the same membership read, for the same
+    // reason and at no extra cost (mobile 9.3 / F20): creating a SERVICE listing
+    // requires the client to supply `communityId`, where creating a rental
+    // listing derives it server-side from membership. Without this the mobile
+    // provider form has no source for a value the server insists on — and the
+    // membership row was already being fetched and discarded here.
+    const primaryMembership =
+      await communityDAL.getPrimaryMembershipForUser(userId);
+    return NextResponse.json(
+      user
+        ? {
+            ...user,
+            verificationStatus:
+              primaryMembership?.membership.verificationStatus ?? null,
+            primaryCommunityId: primaryMembership?.community.id ?? null,
+          }
+        : user,
+    );
   } catch (error) {
     return handleApiError(error);
   }
@@ -46,6 +76,24 @@ async function patchHandler(request: NextRequest) {
     // Parse request body
     const body = await parseFormData(request);
 
+    // Refuse an email change outright (SEC-02). This reads the RAW body: the
+    // schema no longer has `email`, so Zod would silently strip it and a client
+    // trying to change its login email would get a 200 for a change that never
+    // happened. Re-sending the current address, in any case, is harmless and
+    // falls through; the field never reaches `updateUser` either way.
+    if (typeof body.email === "string") {
+      const current = await userDAL.getUserById(userId);
+      if (body.email.trim().toLowerCase() !== current.email.toLowerCase()) {
+        return NextResponse.json(
+          {
+            error: "Email cannot be changed here.",
+            code: "EMAIL_CHANGE_NOT_SUPPORTED",
+          },
+          { status: 400 },
+        );
+      }
+    }
+
     // Validate form data
     const validationResult = updateProfileApiSchema.safeParse(body);
 
@@ -60,6 +108,18 @@ async function patchHandler(request: NextRequest) {
     }
 
     const { address, ...userFields } = validationResult.data;
+
+    // Only the caller's own avatar blob may be saved here (SEC-11). Anything
+    // else is dropped, not rejected: the upload route already set the column,
+    // so the app's follow-up PATCH is redundant, and a foreign URL is the only
+    // way the DELETE route's "current image" ownership fallback could be aimed
+    // at another user's blob.
+    if (
+      typeof userFields.profileImageUrl === "string" &&
+      !isOwnProfileImagePath(userFields.profileImageUrl, userId)
+    ) {
+      delete userFields.profileImageUrl;
+    }
 
     // Update user profile
     const userResult = await tryCatch(userDAL.updateUser(userId, userFields));

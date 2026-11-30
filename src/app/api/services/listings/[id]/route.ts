@@ -9,9 +9,11 @@ import {
   parseFormData,
   getCurrentUserId,
 } from "@/lib/api/route-helpers";
-import { communityDAL, serviceListingDAL } from "@/dal";
+import { serviceListingDAL } from "@/dal";
+import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
 import { patchServiceListingSchema } from "@/features/services/lib/service-api-schemas";
 import { ServiceListingService } from "@/features/services/services/service-listing-service";
+import { toServiceListingDetailResponse } from "@/features/services/lib/service-listing-response";
 
 /**
  * GET /api/services/listings/[id]
@@ -52,14 +54,13 @@ async function getHandler(
     const isProvider = listing.providerId === userId;
     let canView = isProvider;
     if (!canView && listing.status === "active") {
-      const [viewerVisible, providerVisible] = await Promise.all([
-        communityDAL.isVisibleInCommunity(userId, listing.communityId),
-        communityDAL.isVisibleInCommunity(
-          listing.providerId,
-          listing.communityId,
-        ),
-      ]);
-      canView = viewerVisible && providerVisible;
+      // Both visible in the listing's community, and neither has hidden the
+      // other's home community (SETTINGS-004).
+      canView = await canViewOwnerItem(
+        userId,
+        listing.providerId,
+        listing.communityId,
+      );
     }
     if (!canView) {
       return NextResponse.json(
@@ -68,7 +69,17 @@ async function getHandler(
       );
     }
 
-    return NextResponse.json(listing);
+    // `isProvider` is decided here rather than left to the client comparing
+    // `providerId` against its own session — the `isOwner` precedent from
+    // P-E6-1, and the same reasoning as `viewerRole` on booking detail. It also
+    // lets the booking CTA explain itself before someone walks into a
+    // four-step flow the preview will then refuse (mobile P-E9-7, Req 11.1).
+    //
+    // Never the raw DAL row: moderation notes are provider-only (PRIV-03).
+    return NextResponse.json({
+      ...toServiceListingDetailResponse(listing, isProvider),
+      isProvider,
+    });
   } catch (error) {
     return handleApiError(error);
   }

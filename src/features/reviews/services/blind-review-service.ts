@@ -9,6 +9,7 @@ import { serviceBookings } from "@/db/schemas/services.schema";
 import { user } from "@/db/schemas/user.schema";
 import { REVIEW_WINDOW_DAYS } from "../constants";
 import { sendReviewReleasedNotification } from "../notifications/blind-review-released";
+import { captureNonCriticalError } from "@/lib/api/route-helpers";
 
 /** Resolved booking info needed for review logic. */
 interface ResolvedBooking {
@@ -19,6 +20,14 @@ interface ResolvedBooking {
   participantB: string;
   completedAt: Date;
   reviewWindowEndAt: Date;
+}
+
+/**
+ * The user-facing noun for a reviewed transaction: an item transaction is a
+ * rental, a service one a booking (TERMINOLOGY-GUIDELINES §3.1, §3.2).
+ */
+function transactionNoun(type: ResolvedBooking["type"]): "rental" | "booking" {
+  return type === "rental" ? "rental" : "booking";
 }
 
 /**
@@ -47,7 +56,9 @@ export class BlindReviewService {
       params.userId === booking.participantA ||
       params.userId === booking.participantB;
     if (!isParticipant) {
-      throw new ForbiddenError("You are not a participant in this booking");
+      throw new ForbiddenError(
+        `You are not a participant in this ${transactionNoun(booking.type)}`,
+      );
     }
 
     // Derive reviewee (the other party)
@@ -64,7 +75,7 @@ export class BlindReviewService {
     // Validate window not expired
     if (new Date() > booking.reviewWindowEndAt) {
       throw new ValidationError(
-        "The review window has expired for this booking",
+        `The review window has expired for this ${transactionNoun(booking.type)}`,
       );
     }
 
@@ -98,7 +109,11 @@ export class BlindReviewService {
 
       // Send notifications (fire-and-forget)
       BlindReviewService.notifyReleasedReviews(allReviews, booking.type).catch(
-        (err) => console.error("Failed to send release notifications:", err),
+        (err) =>
+          captureNonCriticalError(err, {
+            route: "BlindReviewService.submitReview",
+            action: "notify_released_reviews",
+          }),
       );
     }
 
@@ -243,12 +258,18 @@ export class BlindReviewService {
         // Notify (fire-and-forget)
         BlindReviewService.notifyReleasedReviews(reviews, bookingType).catch(
           (err) =>
-            console.error("Failed to send cron release notifications:", err),
+            captureNonCriticalError(err, {
+              route: "BlindReviewService.releaseExpiredReviews",
+              action: "notify_cron_released_reviews",
+            }),
         );
 
         released += reviews.length;
       } catch (err) {
-        console.error("Failed to release expired review group:", err);
+        captureNonCriticalError(err, {
+          route: "BlindReviewService.releaseExpiredReviews",
+          action: "release_expired_review_group",
+        });
         failed += reviews.length;
       }
     }
@@ -301,7 +322,7 @@ export class BlindReviewService {
 
     if (row.requestStatus !== "completed") {
       throw new ValidationError(
-        "Reviews can only be submitted for completed bookings",
+        "Reviews can only be submitted for completed rentals",
       );
     }
 
@@ -309,7 +330,7 @@ export class BlindReviewService {
     const completedAt = row.returnConfirmedAt;
     if (!completedAt) {
       throw new ValidationError(
-        "Reviews can only be submitted for completed bookings",
+        "Reviews can only be submitted for completed rentals",
       );
     }
 

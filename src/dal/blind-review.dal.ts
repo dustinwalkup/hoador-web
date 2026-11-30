@@ -63,12 +63,15 @@ export class BlindReviewDAL extends BaseDAL {
 
       return review;
     } catch (error) {
-      // Provide a more specific message for the unique constraint violation
+      // Provide a more specific message for the unique constraint violation.
+      // drizzle wraps the pg error; its code is on `.cause` (SEC-16).
+      const pgError =
+        (error as { cause?: { code?: string } } | null)?.cause ?? error;
       if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "23505"
+        pgError &&
+        typeof pgError === "object" &&
+        "code" in pgError &&
+        (pgError as { code?: string }).code === "23505"
       ) {
         throw new ConflictError(
           "You have already submitted a review for this booking",
@@ -379,7 +382,14 @@ export class BlindReviewDAL extends BaseDAL {
       await this.db
         .update(blindReviews)
         .set({ releasedAt: blindReviews.reviewWindowEndAt })
-        .where(inArray(blindReviews.id, reviewIds));
+        // Skip rows an overlapping cron run already released, so their
+        // release notifications are not sent twice.
+        .where(
+          and(
+            isNull(blindReviews.releasedAt),
+            inArray(blindReviews.id, reviewIds),
+          ),
+        );
     } catch (error) {
       this.handleError(error, "BlindReviewDAL.releaseExpired");
     }

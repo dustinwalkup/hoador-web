@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { withRequestLogging } from "@/lib/api/with-request-logging";
-import { uploadToBlob, deleteFromBlob } from "@/services/vercel-blob";
+import {
+  uploadToBlob,
+  deleteFromBlob,
+  pathnameFromBlobUrl,
+} from "@/services/vercel-blob";
+import { userDAL } from "@/dal";
 import {
   handleApiError,
   getAuthenticatedUserResponse,
@@ -22,7 +27,7 @@ async function postHandler(request: NextRequest) {
     if (authResult instanceof NextResponse) {
       return authResult; // Returns 401
     }
-    const { user } = authResult;
+    const { user, userId } = authResult;
 
     const formData = await request.formData();
     const file = formData.get("file") as File;
@@ -64,10 +69,11 @@ async function postHandler(request: NextRequest) {
       compressionRatio: `${((1 - processedMetadata.size / originalMetadata.size) * 100).toFixed(1)}%`,
     });
 
-    // Generate unique filename with .jpg extension
+    // Generate unique filename with .jpg extension, scoped under the owner's
+    // id so DELETE can check ownership by prefix.
     const timestamp = Date.now();
     const sanitizedName = file.name.replace(/[^a-zA-Z0-9.-]/g, "_");
-    const filename = `profiles/${timestamp}-${sanitizedName.replace(/\.[^/.]+$/, ".jpg")}`;
+    const filename = `profiles/${userId}/${timestamp}-${sanitizedName.replace(/\.[^/.]+$/, ".jpg")}`;
 
     // Get current user's profile image before upload (for cleanup)
     const currentProfileImageUrl = user.profileImageUrl;
@@ -75,13 +81,23 @@ async function postHandler(request: NextRequest) {
     // Upload processed image to Vercel Blob
     const blob = await uploadToBlob(filename, processedBuffer);
 
-    // Background cleanup: delete old profile image if it exists
+    // The server, not the client, records the avatar (SEC-11): PATCH
+    // /api/profile only accepts this user's own blob URLs now. If the write
+    // fails, drop the new blob rather than leave it orphaned.
+    try {
+      await userDAL.updateUser(userId, { profileImageUrl: blob.url });
+    } catch (error) {
+      deleteFromBlob(blob.pathname).catch(() => {});
+      throw error;
+    }
+
+    // Background cleanup: delete old profile image if it exists. Only blobs
+    // under this user's own prefix — never whatever the column pointed at.
     if (currentProfileImageUrl) {
       try {
-        const oldImageUrl = new URL(currentProfileImageUrl);
-        const oldPathname = oldImageUrl.pathname.substring(1); // Remove leading slash
+        const oldPathname = pathnameFromBlobUrl(currentProfileImageUrl);
 
-        if (oldPathname.startsWith("profiles/")) {
+        if (oldPathname.startsWith(`profiles/${userId}/`)) {
           // Don't await this - run in background
           deleteFromBlob(oldPathname).catch((error) => {
             console.warn(
@@ -123,6 +139,7 @@ async function deleteHandler(request: NextRequest) {
     if (authResult instanceof NextResponse) {
       return authResult; // Returns 401
     }
+    const { user, userId } = authResult;
 
     const { searchParams } = new URL(request.url);
     const pathname = searchParams.get("pathname");
@@ -134,12 +151,43 @@ async function deleteHandler(request: NextRequest) {
       );
     }
 
-    // Validate that this is a profile image path
-    if (!pathname.startsWith("profiles/")) {
+    // Validate that this is a profile image path. Dot segments are refused so
+    // a path like `profiles/<me>/../<victim>.jpg` cannot pass the prefix check.
+    if (
+      !pathname.startsWith("profiles/") ||
+      pathname.split("/").some((segment) => segment === "..")
+    ) {
       return NextResponse.json(
         { error: "Invalid profile image path" },
         { status: 400 },
       );
+    }
+
+    // Ownership: a user may delete only their own uploads — anything under
+    // their user-scoped prefix, or the exact blob backing their current
+    // profile image (legacy flat paths from before user-scoped uploads).
+    let currentImagePathname: string | null = null;
+    if (user.profileImageUrl) {
+      try {
+        currentImagePathname = pathnameFromBlobUrl(user.profileImageUrl);
+      } catch {
+        currentImagePathname = null;
+      }
+    }
+    const ownsBlob =
+      pathname.startsWith(`profiles/${userId}/`) ||
+      (currentImagePathname !== null && pathname === currentImagePathname);
+    if (!ownsBlob) {
+      return NextResponse.json(
+        { error: "You can only delete your own profile image" },
+        { status: 403 },
+      );
+    }
+
+    // Clear the column BEFORE deleting the blob (mobile P-E14-2): if the write
+    // fails the blob is untouched, instead of the profile pointing at a 404.
+    if (pathname === currentImagePathname) {
+      await userDAL.updateUser(userId, { profileImageUrl: null });
     }
 
     await deleteFromBlob(pathname);

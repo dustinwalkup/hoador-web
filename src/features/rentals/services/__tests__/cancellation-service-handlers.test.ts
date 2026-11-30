@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { ForbiddenError, NotFoundError, ValidationError } from "@/dal/errors";
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "@/dal/errors";
 
 const mockGetRentalRequestById = vi.fn();
 const mockCancelRentalRequest = vi.fn();
@@ -9,6 +14,7 @@ const mockRecordRefund = vi.fn();
 const mockUpdateDepositHoldStatus = vi.fn();
 const mockUpdateOwnerTransferStatus = vi.fn();
 const mockMarkCancelled = vi.fn();
+const mockGetDepositHoldState = vi.fn();
 const mockGetUserById = vi.fn();
 const mockAuditCreate = vi.fn();
 const mockProcessRefund = vi.fn();
@@ -39,6 +45,8 @@ vi.mock("@/dal", () => ({
     updateOwnerTransferStatus: (...args: unknown[]) =>
       mockUpdateOwnerTransferStatus(...args),
     markCancelled: (...args: unknown[]) => mockMarkCancelled(...args),
+    getDepositHoldState: (...args: unknown[]) =>
+      mockGetDepositHoldState(...args),
   },
   userDAL: {
     getUserById: (...args: unknown[]) => mockGetUserById(...args),
@@ -137,7 +145,13 @@ describe("CancellationService", () => {
           userId: "renter-1",
         }),
       );
-      expect(mockSendRentalCancelledNotification).toHaveBeenCalled();
+      // Still a request, so the owner is told a rental REQUEST was cancelled.
+      expect(mockSendRentalCancelledNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recipientUserId: "owner-1",
+          stage: "request",
+        }),
+      );
       expect(mockProcessRefund).not.toHaveBeenCalled();
       expect(mockReleaseDepositHold).not.toHaveBeenCalled();
       expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
@@ -253,7 +267,7 @@ describe("CancellationService", () => {
       mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
       mockRecordRefund.mockResolvedValue(undefined);
       mockReleaseDepositHold.mockResolvedValue(undefined);
-      mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
       mockCancelApprovedRental.mockResolvedValue(undefined);
       mockMarkCancelled.mockResolvedValue(undefined);
       mockSendNotification.mockResolvedValue(undefined);
@@ -285,9 +299,83 @@ describe("CancellationService", () => {
       expect(mockSendOpsAlert).toHaveBeenCalledWith(
         expect.objectContaining({ sendEmailAlert: true }),
       );
+      // Accepted, so it is a rental now, not a request.
+      expect(mockSendRentalCancelledNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recipientUserId: "owner-1",
+          stage: "rental",
+        }),
+      );
     });
 
-    it("when refund fails, returns error and does not mark rental cancelled", async () => {
+    // ⚠️ The regression for P-E12-1 (mobile Req 2.2.3 / 18.2.4). `sendNotification`
+    // passes `message` straight into `buildPushPayload` as the push BODY, and
+    // there is no in-app/push split — whatever is written here reaches a lock
+    // screen. This body used to read "Your refund of $100.00 has been
+    // processed", which put a dollar figure on a locked phone.
+    //
+    // The `data` bag is a different matter and deliberately still carries the
+    // amount: `buildPushPayload` allowlists reference ids and drops everything
+    // else, so `refundAmount` never leaves the server. That allowlist is the
+    // mechanism, which is why widening it (P-E12-4) must add keys and never
+    // become a passthrough.
+    it("keeps every money figure out of the refund notification's push body", async () => {
+      const startDate = addHours(new Date(), 48);
+      mockGetRentalCancellationContext.mockResolvedValue({
+        rentalRequestId: "req-1",
+        rentalId: "rental-1",
+        renterId: "renter-1",
+        ownerId: "owner-1",
+        status: "approved",
+        startDate,
+        listingName: "Pressure Washer",
+        rentalPrice: "100",
+        serviceFee: "12",
+        totalChargeAmount: "112",
+        depositHoldStatus: "held",
+        securityDepositAuthId: "pi_dep_1",
+        rentalChargeId: "ch_1",
+        paymentId: "pay-1",
+        paymentStatus: "succeeded",
+        ownerConnectedAccountId: "acct_1",
+      });
+      mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
+      mockRecordRefund.mockResolvedValue(undefined);
+      mockReleaseDepositHold.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
+      mockCancelApprovedRental.mockResolvedValue(undefined);
+      mockMarkCancelled.mockResolvedValue(undefined);
+      mockSendNotification.mockResolvedValue(undefined);
+      mockSendOpsAlert.mockResolvedValue(undefined);
+
+      await cancelApprovedRental("req-1", "renter-1", "renter", {});
+
+      const refundCall = mockSendNotification.mock.calls
+        .map(
+          ([arg]) =>
+            arg as {
+              type: string;
+              message: string;
+              data?: Record<string, unknown>;
+            },
+        )
+        .find((arg) => arg.type === "payment_refunded");
+      expect(refundCall).toBeDefined();
+
+      // The listing name carries no digits, so ANY digit in the body is a
+      // number that should not be there — a stricter guard than hunting for
+      // a "$", which a future currency or a bare "100.00" would slip past.
+      expect(refundCall!.message).not.toMatch(/\d/);
+      expect(refundCall!.message).not.toContain("$");
+      expect(refundCall!.message).toContain("Pressure Washer");
+
+      // Still in `data`, where the allowlist keeps it off the device.
+      expect(refundCall!.data).toMatchObject({ refundAmount: "100" });
+    });
+
+    // CONC-02: the claim now precedes the refund, so a failed refund leaves
+    // the rental cancelled (it cannot be un-claimed) and pages ops instead.
+    it("when refund fails, stays cancelled, alerts ops and returns an error", async () => {
       mockGetRentalCancellationContext.mockResolvedValue({
         rentalRequestId: "req-1",
         rentalId: "rental-1",
@@ -318,10 +406,24 @@ describe("CancellationService", () => {
 
       expect(result).toEqual({
         success: false,
-        error: "Charge already refunded",
+        error: expect.stringContaining("refund could not be processed"),
       });
-      expect(mockCancelApprovedRental).not.toHaveBeenCalled();
+      expect(mockCancelApprovedRental).toHaveBeenCalled();
       expect(mockRecordRefund).not.toHaveBeenCalled();
+      expect(mockMarkCancelled).toHaveBeenCalledWith("rental-1", {
+        depositHoldStatus: "released",
+      });
+      expect(mockSendOpsAlert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: "refund_failed_on_cancel",
+          rentalId: "rental-1",
+        }),
+      );
+      expect(
+        mockSendNotification.mock.calls.some(
+          ([arg]) => (arg as { type: string }).type === "payment_refunded",
+        ),
+      ).toBe(false);
     });
   });
 
@@ -348,7 +450,7 @@ describe("CancellationService", () => {
       mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
       mockRecordRefund.mockResolvedValue(undefined);
       mockReleaseDepositHold.mockResolvedValue(undefined);
-      mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
       mockCreateOwnerTransfer.mockResolvedValue({
         success: true,
         transferId: "tr_1",
@@ -398,7 +500,7 @@ describe("CancellationService", () => {
         rentalId: "rental-1",
         renterId: "renter-1",
         ownerId: "owner-1",
-        status: "active",
+        status: "approved",
         startDate: new Date(),
         rentalPrice: "100",
         serviceFee: "12",
@@ -413,7 +515,7 @@ describe("CancellationService", () => {
       mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
       mockRecordRefund.mockResolvedValue(undefined);
       mockReleaseDepositHold.mockResolvedValue(undefined);
-      mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
       mockCreateOwnerTransfer.mockResolvedValue({
         success: true,
         transferId: "tr_1",
@@ -451,7 +553,7 @@ describe("CancellationService", () => {
         rentalId: "rental-1",
         renterId: "renter-1",
         ownerId: "owner-1",
-        status: "active",
+        status: "approved",
         startDate: new Date(),
         rentalPrice: "100",
         serviceFee: "12",
@@ -464,7 +566,7 @@ describe("CancellationService", () => {
       });
       mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
       mockRecordRefund.mockResolvedValue(undefined);
-      mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
       mockCancelApprovedRental.mockResolvedValue(undefined);
       mockMarkCancelled.mockResolvedValue(undefined);
       mockSendOpsAlert.mockResolvedValue(undefined);
@@ -525,7 +627,7 @@ describe("CancellationService", () => {
     beforeEach(() => {
       mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
       mockRecordRefund.mockResolvedValue(undefined);
-      mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
       mockCancelApprovedRental.mockResolvedValue(undefined);
       mockMarkCancelled.mockResolvedValue(undefined);
       mockSendNotification.mockResolvedValue(undefined);
@@ -598,14 +700,98 @@ describe("CancellationService", () => {
 
       expect(result.success).toBe(true);
       expect(mockReleaseDepositHold).not.toHaveBeenCalled();
+      // A compare-and-swap now: the cron may have claimed it since (CONC-10).
       expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
         "rental-1",
         "released",
+        { fromStatus: ["scheduled", "placing"] },
       );
+      expect(mockGetDepositHoldState).not.toHaveBeenCalled();
       expect(mockMarkCancelled).toHaveBeenCalledWith(
         "rental-1",
         expect.objectContaining({ depositHoldStatus: "released" }),
       );
+    });
+
+    // CONC-10: the cron or a retry is placing the hold right now. Taking the
+    // row makes the placer lose its finalize write and release its own hold.
+    it("deposit 'placing': taken to released, the placer releases its own hold", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue({
+        ...heldContext(),
+        depositHoldStatus: "placing",
+        securityDepositAuthId: null,
+      });
+
+      const result = await cancelApprovedRental(
+        "req-1",
+        "renter-1",
+        "renter",
+        {},
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockUpdateDepositHoldStatus).toHaveBeenCalledWith(
+        "rental-1",
+        "released",
+        { fromStatus: ["scheduled", "placing"] },
+      );
+      expect(mockReleaseDepositHold).not.toHaveBeenCalled();
+    });
+
+    // CONC-10: the context said `scheduled`, but the cron placed the hold
+    // while the refund ran. Writing `released` blindly would strand a live
+    // hold; the swap loses, and the fresh read finds it to release.
+    it("hold placed after the context was read: released, not stranded", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue({
+        ...heldContext(),
+        depositHoldStatus: "scheduled",
+        securityDepositAuthId: null,
+      });
+      mockUpdateDepositHoldStatus.mockResolvedValueOnce(false);
+      mockGetDepositHoldState.mockResolvedValue({
+        depositHoldStatus: "held",
+        securityDepositAuthId: "pi_dep_late",
+      });
+      mockReleaseDepositHold.mockResolvedValue(undefined);
+
+      const result = await cancelApprovedRental(
+        "req-1",
+        "renter-1",
+        "renter",
+        {},
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockGetDepositHoldState).toHaveBeenCalledWith("rental-1");
+      expect(mockReleaseDepositHold).toHaveBeenCalledWith("pi_dep_late");
+      expect(mockUpdateDepositHoldStatus).toHaveBeenLastCalledWith(
+        "rental-1",
+        "released",
+        expect.objectContaining({ depositReleasedAt: expect.any(Date) }),
+      );
+    });
+
+    it("swap lost to a failed placement: nothing to release", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue({
+        ...heldContext(),
+        depositHoldStatus: "scheduled",
+        securityDepositAuthId: null,
+      });
+      mockUpdateDepositHoldStatus.mockResolvedValueOnce(false);
+      mockGetDepositHoldState.mockResolvedValue({
+        depositHoldStatus: "failed",
+        securityDepositAuthId: null,
+      });
+
+      const result = await cancelApprovedRental(
+        "req-1",
+        "renter-1",
+        "renter",
+        {},
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockReleaseDepositHold).not.toHaveBeenCalled();
     });
   });
 
@@ -616,7 +802,7 @@ describe("CancellationService", () => {
         rentalId: "rental-1",
         renterId: "renter-1",
         ownerId: "owner-1",
-        status: "active",
+        status: "approved",
         startDate: new Date(),
         rentalPrice: "100",
         serviceFee: "12",
@@ -631,7 +817,7 @@ describe("CancellationService", () => {
       mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
       mockRecordRefund.mockResolvedValue(undefined);
       mockReleaseDepositHold.mockRejectedValue(new Error("stripe unavailable"));
-      mockUpdateDepositHoldStatus.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
       mockCreateOwnerTransfer.mockResolvedValue({
         success: true,
         transferId: "tr_1",
@@ -654,6 +840,208 @@ describe("CancellationService", () => {
       expect(markCancelledExtra).toMatchObject({
         ownerTransferStatus: "completed",
       });
+    });
+  });
+
+  // CONC-02: the status claim (the DAL's `approved`-guarded UPDATE) must win
+  // before any Stripe call, so an owner's concurrent `start` can never leave a
+  // refunded renter AND a later full payout.
+  describe("claim before money moves (CONC-02)", () => {
+    const approvedCtx = (overrides: Record<string, unknown> = {}) => ({
+      rentalRequestId: "req-1",
+      rentalId: "rental-1",
+      renterId: "renter-1",
+      ownerId: "owner-1",
+      status: "approved",
+      // <24h out: the renter tier keeps a share for the owner, so a transfer
+      // is on the table and its absence is meaningful.
+      startDate: addHours(new Date(), 2),
+      listingName: "Ladder",
+      rentalPrice: "100",
+      serviceFee: "12",
+      totalChargeAmount: "112",
+      depositHoldStatus: "held",
+      securityDepositAuthId: "pi_dep_1",
+      rentalChargeId: "ch_1",
+      paymentId: "pay-1",
+      paymentStatus: "succeeded",
+      ownerConnectedAccountId: "acct_1",
+      ...overrides,
+    });
+
+    beforeEach(() => {
+      mockProcessRefund.mockResolvedValue({ success: true, refundId: "re_1" });
+      mockRecordRefund.mockResolvedValue(undefined);
+      mockReleaseDepositHold.mockResolvedValue(undefined);
+      mockUpdateDepositHoldStatus.mockResolvedValue(true);
+      mockCreateOwnerTransfer.mockResolvedValue({
+        success: true,
+        transferId: "tr_1",
+      });
+      mockUpdateOwnerTransferStatus.mockResolvedValue(undefined);
+      mockCancelApprovedRental.mockResolvedValue(undefined);
+      mockMarkCancelled.mockResolvedValue(undefined);
+      mockSendNotification.mockResolvedValue(undefined);
+      mockSendOpsAlert.mockResolvedValue(undefined);
+      mockSendRentalCancelledNotification.mockResolvedValue(undefined);
+    });
+
+    it("cancel: claims before refunding", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(approvedCtx());
+
+      const result = await cancelApprovedRental(
+        "req-1",
+        "renter-1",
+        "renter",
+        {},
+      );
+
+      expect(result.success).toBe(true);
+      const claimOrder = mockCancelApprovedRental.mock.invocationCallOrder[0];
+      expect(claimOrder).toBeLessThan(
+        mockProcessRefund.mock.invocationCallOrder[0],
+      );
+      expect(claimOrder).toBeLessThan(
+        mockReleaseDepositHold.mock.invocationCallOrder[0],
+      );
+      expect(claimOrder).toBeLessThan(
+        mockCreateOwnerTransfer.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("cancel: a lost claim throws ConflictError and moves no money", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(approvedCtx());
+      mockCancelApprovedRental.mockRejectedValue(
+        new ConflictError("This rental changed state — refresh and try again."),
+      );
+
+      await expect(
+        cancelApprovedRental("req-1", "renter-1", "renter", {}),
+      ).rejects.toThrow(ConflictError);
+
+      expect(mockProcessRefund).not.toHaveBeenCalled();
+      expect(mockRecordRefund).not.toHaveBeenCalled();
+      expect(mockReleaseDepositHold).not.toHaveBeenCalled();
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+      expect(mockMarkCancelled).not.toHaveBeenCalled();
+    });
+
+    it("cancel: a non-conflict claim error propagates as-is", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(
+        approvedCtx({ paymentStatus: "refunded" }),
+      );
+      const dbError = new Error("connection reset");
+      mockCancelApprovedRental.mockRejectedValue(dbError);
+
+      await expect(
+        cancelApprovedRental("req-1", "renter-1", "renter", {}),
+      ).rejects.toBe(dbError);
+      expect(mockProcessRefund).not.toHaveBeenCalled();
+    });
+
+    it("cancel: already refunded — finishes the transition without refunding or paying the owner", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(
+        approvedCtx({ paymentStatus: "refunded" }),
+      );
+
+      const result = await cancelApprovedRental(
+        "req-1",
+        "renter-1",
+        "renter",
+        {},
+      );
+
+      expect(result).toEqual({ success: true, refundAmount: 50 });
+      expect(mockCancelApprovedRental).toHaveBeenCalled();
+      expect(mockProcessRefund).not.toHaveBeenCalled();
+      expect(mockRecordRefund).not.toHaveBeenCalled();
+      expect(mockReleaseDepositHold).toHaveBeenCalledWith("pi_dep_1");
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+      expect(mockSendOpsAlert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: "owner_transfer_skipped_prior_refund",
+        }),
+      );
+      expect(mockMarkCancelled).toHaveBeenCalledWith("rental-1", {
+        depositHoldStatus: "released",
+      });
+    });
+
+    it("cancel: already refunded and the claim loses — no-op success", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(
+        approvedCtx({ paymentStatus: "refunded" }),
+      );
+      mockCancelApprovedRental.mockRejectedValue(
+        new ConflictError("This rental changed state — refresh and try again."),
+      );
+
+      const result = await cancelApprovedRental(
+        "req-1",
+        "renter-1",
+        "renter",
+        {},
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockReleaseDepositHold).not.toHaveBeenCalled();
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+      expect(mockMarkCancelled).not.toHaveBeenCalled();
+    });
+
+    it("no-show: rejects a rental that is not approved, before any money moves", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(
+        approvedCtx({ status: "active" }),
+      );
+
+      await expect(
+        applyNoShow("req-1", "renter_no_show", "admin-1"),
+      ).rejects.toThrow(ValidationError);
+
+      expect(mockCancelApprovedRental).not.toHaveBeenCalled();
+      expect(mockProcessRefund).not.toHaveBeenCalled();
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+    });
+
+    it("no-show: claims before refunding", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(approvedCtx());
+
+      await applyNoShow("req-1", "renter_no_show", "admin-1");
+
+      expect(mockCancelApprovedRental.mock.invocationCallOrder[0]).toBeLessThan(
+        mockProcessRefund.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("no-show: a lost claim throws ConflictError and moves no money", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(approvedCtx());
+      mockCancelApprovedRental.mockRejectedValue(
+        new ConflictError("This rental changed state — refresh and try again."),
+      );
+
+      await expect(
+        applyNoShow("req-1", "renter_no_show", "admin-1"),
+      ).rejects.toThrow(ConflictError);
+
+      expect(mockProcessRefund).not.toHaveBeenCalled();
+      expect(mockReleaseDepositHold).not.toHaveBeenCalled();
+      expect(mockCreateOwnerTransfer).not.toHaveBeenCalled();
+    });
+
+    it("no-show: refund failure after the claim alerts ops and reports failure", async () => {
+      mockGetRentalCancellationContext.mockResolvedValue(approvedCtx());
+      mockProcessRefund.mockResolvedValue({
+        success: false,
+        error: "card_declined",
+      });
+
+      const result = await applyNoShow("req-1", "owner_no_show", "admin-1");
+
+      expect(result.success).toBe(false);
+      expect(mockRecordRefund).not.toHaveBeenCalled();
+      expect(mockMarkCancelled).toHaveBeenCalled();
+      expect(mockSendOpsAlert).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "refund_failed_no_show" }),
+      );
     });
   });
 });

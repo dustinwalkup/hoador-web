@@ -1,7 +1,6 @@
 import {
   auditLogDAL,
   legalDocumentDAL,
-  listingDAL,
   paymentDAL,
   paymentLifecycleDAL,
   rentalDAL,
@@ -11,8 +10,10 @@ import type { InsertRentalRequestPayload } from "@/dal/rentals.dal";
 import { LEGAL_DOCUMENT_IDS } from "@/constants/legal-documents";
 import { trackActivity } from "@/features/activity/lib/track-activity";
 import type { CreateRentalRequestFormData } from "@/features/rentals/lib/form-schema";
-import { calculateRentalPricing } from "@/features/rentals/lib/pricing";
-import type { RentalPricingListingInput } from "@/features/rentals/lib/pricing";
+import { quoteRentalRequest } from "@/features/rentals/services/rental-quote";
+import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { isPastDay } from "@/features/rentals/lib/availability";
+import { hoursUntilPickup } from "@/features/rentals/lib/cancellation-eligibility";
 import {
   sendPaymentFailureNotificationToOwner,
   sendPaymentFailureNotificationToRenter,
@@ -24,10 +25,13 @@ import {
 import { sendRentalApprovedNotification } from "@/features/rentals/notifications/rental-approved";
 import { sendRentalRequestCreatedNotification } from "@/features/rentals/notifications/rental-request-created";
 import { captureNonCriticalError } from "@/lib/api/route-helpers";
+import { sendOpsAlert } from "@/features/notifications/lib/ops-alerts";
 import { closeNeedsFulfilledByBooking } from "@/features/neighborhood-needs/services/neighborhood-needs-service";
-import { differenceInDays } from "@/lib/utils/date.utils";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
-import { STRIPE_MINIMUM_CHARGE_USD } from "@/constants/payments";
+import {
+  DEPOSIT_HOLD_LEAD_HOURS,
+  STRIPE_MINIMUM_CHARGE_USD,
+} from "@/constants/payments";
 import {
   chargeRentalPayment,
   getPaymentErrorMessage,
@@ -87,6 +91,17 @@ function buildAttributionContext(context: CreateRentalRequestContext): {
 export interface ApproveRentalRequestInput {
   pickupInstructions?: string;
   returnInstructions?: string;
+}
+
+/**
+ * Throws `CounterpartyUnavailableError` unless the user is an active account
+ * that has not self-deleted (BIZ-07).
+ */
+async function assertCounterpartyActive(userId: string): Promise<void> {
+  if (!(await userDAL.isActiveAccount(userId))) {
+    const { CounterpartyUnavailableError } = await import("@/dal/errors");
+    throw new CounterpartyUnavailableError();
+  }
 }
 
 /** Result of approveRentalRequest: success with payment ids, or failure with message. */
@@ -153,47 +168,51 @@ export class RentalService {
     userId: string,
     context: CreateRentalRequestContext,
   ): Promise<{ id: string }> {
-    const listing = await listingDAL.getListingById(formData.listingId);
-    if (!listing) {
-      const { NotFoundError } = await import("@/dal/errors");
-      throw new NotFoundError("Listing", formData.listingId);
+    // The same call the preview endpoint makes, so a quote and the request it
+    // becomes cannot diverge (mobile D-E8A-1). `quoteRentalRequest` throws
+    // NotFoundError for a missing listing; everything else comes back as a
+    // blocker, and creation treats the first one as fatal — preserving the
+    // messages this method has always thrown.
+    const quote = await quoteRentalRequest(
+      {
+        listingId: formData.listingId,
+        startDate: formData.startDate,
+        endDate: formData.endDate,
+        deliveryRequested: formData.deliveryRequested,
+        setupRequested: formData.setupRequested,
+      },
+      userId,
+    );
+
+    // **This is the guard that did not exist before** (mobile P-E8A-2b). Until
+    // now the ONLY thing preventing a double-booking was the web date picker:
+    // this method validated the listing, the own-listing rule and the period
+    // bounds, then inserted — with no availability check and no DB constraint
+    // behind it. Any client that skipped the picker could book over a live
+    // rental, which is what a second client was about to be able to do.
+    const [blocker] = quote.blockers;
+    if (blocker) {
+      // BIZ-08's eligibility blockers get their typed 409; every other blocker
+      // keeps its pre-existing bare `Error`.
+      if (
+        blocker.code === "LISTING_NOT_BOOKABLE" ||
+        blocker.code === "LISTING_ARCHIVED" ||
+        blocker.code === "LISTING_NOT_APPROVED" ||
+        blocker.code === "COMMUNITY_NOT_VISIBLE"
+      ) {
+        const errors = await import("@/dal/errors");
+        const ErrorByCode = {
+          LISTING_NOT_BOOKABLE: errors.ListingNotBookableError,
+          LISTING_ARCHIVED: errors.ListingArchivedError,
+          LISTING_NOT_APPROVED: errors.ListingNotApprovedError,
+          COMMUNITY_NOT_VISIBLE: errors.CommunityNotVisibleError,
+        } as const;
+        throw new ErrorByCode[blocker.code](blocker.message);
+      }
+      throw new Error(blocker.message);
     }
 
-    if (listing.owner.id === userId) {
-      throw new Error("Cannot rent your own listing");
-    }
-
-    const totalDays =
-      differenceInDays(formData.endDate, formData.startDate) + 1;
-    if (totalDays < listing.minimumRentalPeriod) {
-      throw new Error(
-        `Minimum rental period is ${listing.minimumRentalPeriod} day(s)`,
-      );
-    }
-    if (totalDays > listing.maximumRentalPeriod) {
-      throw new Error(
-        `Maximum rental period is ${listing.maximumRentalPeriod} days`,
-      );
-    }
-
-    const pricingInputListing: RentalPricingListingInput = {
-      dailyRate: String(listing.dailyRate),
-      weeklyRate:
-        listing.weeklyRate != null ? String(listing.weeklyRate) : null,
-      monthlyRate:
-        listing.monthlyRate != null ? String(listing.monthlyRate) : null,
-      deliveryFee: String(listing.deliveryFee),
-      setupFee: String(listing.setupFee),
-      securityDeposit: String(listing.securityDeposit),
-    };
-
-    const pricing = calculateRentalPricing({
-      listing: pricingInputListing,
-      totalDays,
-      deliveryRequested: formData.deliveryRequested,
-      setupRequested: formData.setupRequested,
-      setupFee: formData.setupFee,
-    });
+    const { totalDays, pricing } = quote;
 
     const sanitizedMessage = formData.message
       ? sanitizeTextWithMaxLength(formData.message, 2000)
@@ -205,7 +224,7 @@ export class RentalService {
     const payload: InsertRentalRequestPayload = {
       listingId: formData.listingId,
       renterId: userId,
-      ownerId: listing.owner.id,
+      ownerId: quote.ownerId,
       startDate: formData.startDate,
       endDate: formData.endDate,
       totalDays,
@@ -406,6 +425,60 @@ export class RentalService {
         "Forbidden: Only the listing owner can approve rental requests",
       );
     }
+    // Before anything reaches Stripe (the customer lookup below already does).
+    // The payment claim alone cannot catch this: cancel, decline and expiry
+    // leave `paymentStatus` at 'pending', so a stale owner screen could charge
+    // the renter for a request that no longer exists (BIZ-01).
+    if (rentalRequest.status !== "pending") {
+      const { RentalRequestNotPendingError } = await import("@/dal/errors");
+      throw new RentalRequestNotPendingError();
+    }
+    // Approving after the start day charges the renter for time they can
+    // never use, and the ≤48h-before-pickup branch below would place the
+    // deposit hold at once (BIZ-10). A day comparison, like startRental's: a
+    // rental starting today can still be approved.
+    if (isPastDay(rentalRequest.startDate)) {
+      const { BookingStartPassedError } = await import("@/dal/errors");
+      throw new BookingStartPassedError(
+        "This rental's start date has already passed, so it can no longer be approved.",
+      );
+    }
+    // BIZ-08: re-check the listing at approve time. The quote gated it at
+    // request time, but the owner may have archived it, an admin unapproved
+    // it, or either party left the community since.
+    if (
+      rentalRequest.listingStatus !== "available" &&
+      rentalRequest.listingStatus !== "rented"
+    ) {
+      const { ListingNotBookableError } = await import("@/dal/errors");
+      throw new ListingNotBookableError(
+        "This listing isn't available to rent right now.",
+      );
+    }
+    if (!rentalRequest.listingIsActive) {
+      const { ListingArchivedError } = await import("@/dal/errors");
+      throw new ListingArchivedError();
+    }
+    if (rentalRequest.listingApprovalStatus !== "approved") {
+      const { ListingNotApprovedError } = await import("@/dal/errors");
+      throw new ListingNotApprovedError();
+    }
+    // ...nor, since the request, hidden each other's home community
+    // (SETTINGS-004): the same gate the quote applied at request time.
+    const visible = await canViewOwnerItem(
+      rentalRequest.renterId,
+      rentalRequest.ownerId,
+      rentalRequest.listingCommunityId,
+    );
+    if (!visible) {
+      const { CommunityNotVisibleError } = await import("@/dal/errors");
+      throw new CommunityNotVisibleError();
+    }
+    // Never charge a renter who can no longer see or dispute it: a deleted
+    // (anonymized) or otherwise inactive account (BIZ-07). Checked here so the
+    // owner gets the right answer before any Stripe work; the claim below
+    // re-checks atomically in case the account goes between the two.
+    await assertCounterpartyActive(rentalRequest.renterId);
 
     const { data: stripeCustomerId, error: customerError } = await tryCatch(
       userDAL.getOrCreateStripeCustomerId(rentalRequest.renterId),
@@ -430,7 +503,7 @@ export class RentalService {
     }
     if (!paymentMethodIdToUse) {
       throw new Error(
-        "No payment method on file for renter. The renter needs to add a payment method in their account before you can approve.",
+        "No payment method on file for renter. The renter needs to add a payment method in their account before you can accept.",
       );
     }
 
@@ -462,7 +535,7 @@ export class RentalService {
     if (totalAmount < STRIPE_MINIMUM_CHARGE_USD) {
       return {
         success: false,
-        error: `This booking total ($${totalAmount.toFixed(2)}) is below the $${STRIPE_MINIMUM_CHARGE_USD.toFixed(2)} minimum required to process a payment. Please contact support.`,
+        error: `This rental total ($${totalAmount.toFixed(2)}) is below the $${STRIPE_MINIMUM_CHARGE_USD.toFixed(2)} minimum required to process a payment. Please contact support.`,
       };
     }
 
@@ -471,11 +544,26 @@ export class RentalService {
     const claimed =
       await rentalDAL.claimRentalRequestPaymentProcessing(rentalId);
     if (!claimed) {
+      // The claim also refuses a renter who stopped being active in between;
+      // say so rather than "already being processed" (BIZ-07).
+      await assertCounterpartyActive(rentalRequest.renterId);
       return {
         success: false,
         error:
           "This rental request's payment is already being processed. Refresh the page to see its current status.",
       };
+    }
+
+    // Before the charge: another request on this listing may have been
+    // approved over these dates since this one was made (CONC-01). On a clash
+    // the DAL has already released the claim.
+    const reserved = await rentalDAL.reserveDatesForApproval(
+      rentalId,
+      isRetryAfterFailure ? "failed" : "pending",
+    );
+    if (!reserved.ok) {
+      const { RentalDatesUnavailableError } = await import("@/dal/errors");
+      throw new RentalDatesUnavailableError();
     }
 
     const chargePayload = {
@@ -607,19 +695,30 @@ export class RentalService {
       };
     }
 
-    await auditLogDAL.create({
-      entityType: "payment",
-      entityId: rentalPaymentIntent.id,
-      action: "payment.captured",
-      userId,
-      metadata: {
-        amount: totalAmount,
-        currency: "usd",
-        status: "succeeded",
-      },
-      ipAddress: context.ipAddress ?? undefined,
-      userAgent: context.userAgent ?? undefined,
-    });
+    // The charge succeeded and the claim is still held: an audit-log failure
+    // must not throw here, or the request strands in `processing` with the
+    // renter charged.
+    const { error: capturedAuditError } = await tryCatch(
+      auditLogDAL.create({
+        entityType: "payment",
+        entityId: rentalPaymentIntent.id,
+        action: "payment.captured",
+        userId,
+        metadata: {
+          amount: totalAmount,
+          currency: "usd",
+          status: "succeeded",
+        },
+        ipAddress: context.ipAddress ?? undefined,
+        userAgent: context.userAgent ?? undefined,
+      }),
+    );
+    if (capturedAuditError) {
+      captureNonCriticalError(capturedAuditError, {
+        route: "RentalService.approveRentalRequest",
+        action: "audit_payment_captured",
+      });
+    }
 
     // Extract Charge ID for later use as source_transaction on owner transfer
     const rentalChargeId =
@@ -637,11 +736,14 @@ export class RentalService {
     if (securityDepositAmount < STRIPE_MINIMUM_CHARGE_USD) {
       depositHoldStatus = "not_applicable";
     } else {
-      const hoursUntilPickup =
-        (new Date(rentalRequest.startDate).getTime() - Date.now()) /
-        (1000 * 60 * 60);
-
-      if (hoursUntilPickup <= 48) {
+      // Measured to the start of the pickup day in Central, the instant the
+      // cron's window and the refund tier use. From the raw stored value a
+      // mobile-stored day (00:00, 7pm Central the evening before) was held
+      // five hours early (HOA-124).
+      if (
+        hoursUntilPickup(new Date(rentalRequest.startDate)) <=
+        DEPOSIT_HOLD_LEAD_HOURS
+      ) {
         // Place deposit hold immediately
         const holdResult = await placeDepositHold({
           rentalId: rentalRequest.id,
@@ -670,7 +772,7 @@ export class RentalService {
           );
         }
       } else {
-        // Schedule for cron to place 48hrs before pickup
+        // Schedule for the cron to place 48h before the pickup day starts
         depositHoldStatus = "scheduled";
       }
     }
@@ -760,6 +862,19 @@ export class RentalService {
               : undefined,
           });
         });
+      } else {
+        // The renter is charged and the request approved, so throwing now
+        // would only hide the gap. Page ops to reconcile it (BIZ-12).
+        await sendOpsAlert({
+          event: "rental_approve_payment_record_failed",
+          rentalId: createdRental.id,
+          message: `Rental ${createdRental.id} (request ${rentalRequest.id}) was charged (PaymentIntent ${rentalPaymentIntent.id}) but writing its payment record failed: ${
+            paymentRecordError instanceof Error
+              ? paymentRecordError.message
+              : String(paymentRecordError)
+          }`,
+          sendEmailAlert: true,
+        });
       }
 
       // Create payment lifecycle record
@@ -776,6 +891,17 @@ export class RentalService {
         captureNonCriticalError(lifecycleError, {
           route: "RentalService.approveRentalRequest",
           action: "create_payment_lifecycle",
+        });
+        // Without this row the payout cron never pays the owner (BIZ-12).
+        await sendOpsAlert({
+          event: "rental_approve_lifecycle_record_failed",
+          rentalId: createdRental.id,
+          message: `Rental ${createdRental.id} (request ${rentalRequest.id}) was charged but creating its payout lifecycle row failed: ${
+            lifecycleError instanceof Error
+              ? lifecycleError.message
+              : String(lifecycleError)
+          }`,
+          sendEmailAlert: true,
         });
       }
 

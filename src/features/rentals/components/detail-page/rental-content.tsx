@@ -1,4 +1,4 @@
-import type { RentalDetails } from "@/dal/rentals.dal";
+import type { RentalDetailResponse } from "@/features/rentals/lib/rental-detail-response";
 import type { DisputeWithRelations } from "@/dal/types";
 import {
   RentalListingInfo,
@@ -13,7 +13,7 @@ import { BookingReviewsSection } from "@/features/reviews/components/booking-rev
 import type { OnboardingStatus } from "@/features/payments/lib/payout-readiness";
 
 interface RentalContentProps {
-  rentalDetails: RentalDetails;
+  rentalDetails: RentalDetailResponse;
   viewContext: "renting" | "lending" | "auto";
   isRenter: boolean;
   isOwner: boolean;
@@ -22,6 +22,10 @@ interface RentalContentProps {
   activeDispute?: DisputeWithRelations | null;
   canReview?: boolean;
   ownerOnboardingStatus?: OnboardingStatus;
+  /** See `RentalActions`. */
+  disputeOpensAt?: string;
+  /** See `RentalActions`. */
+  rentalAgreementGenerated?: boolean;
 }
 
 export function RentalContent({
@@ -34,6 +38,8 @@ export function RentalContent({
   activeDispute,
   canReview,
   ownerOnboardingStatus,
+  disputeOpensAt,
+  rentalAgreementGenerated,
 }: RentalContentProps) {
   return (
     <div className="grid grid-cols-1 gap-8 lg:grid-cols-3">
@@ -60,7 +66,7 @@ export function RentalContent({
           activeDispute={activeDispute}
         />
         <RentalListingInfo rentalDetails={rentalDetails} />
-        <RentalDetailsCard rentalDetails={rentalDetails} />
+        <RentalDetailsCard rentalDetails={rentalDetails} isOwner={isOwner} />
         <RentalMessagesCard
           rentalDetails={rentalDetails}
           isRenter={isRenter}
@@ -90,6 +96,8 @@ export function RentalContent({
           activeDispute={activeDispute}
           canReview={canReview}
           ownerOnboardingStatus={ownerOnboardingStatus}
+          disputeOpensAt={disputeOpensAt}
+          rentalAgreementGenerated={rentalAgreementGenerated}
         />
         <RentalProtection />
       </div>
