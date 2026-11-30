@@ -16,7 +16,10 @@ env:
 jobs:
   e2e:
     name: Playwright E2E Tests
-    runs-on: ubuntu-latest
+    # Pinned: when ubuntu-latest moved to 26.04 (Nov 2026), `playwright install
+    # chromium` refused it ("does not support chromium on ubuntu26.04-x64").
+    # Move up once the installed Playwright supports the newer image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     services:
@@ -51,7 +54,7 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lockb') }}
 
-      # No --with-deps: the ubuntu-latest image already ships Chromium's system
+      # No --with-deps: the ubuntu-24.04 image already ships Chromium's system
       # libraries, and the apt cycle it triggers can stall for 30+ min when the
       # runner's Azure apt mirror is unreachable. timeout-minutes fails fast if
       # the browser download itself ever hangs.

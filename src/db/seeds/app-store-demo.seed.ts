@@ -231,7 +231,8 @@ const ITEMS: readonly Item[] = [
     image: "/images/stock/kayak.webp",
     description:
       "Nimble 9 ft kayak that is a blast on the lake. Comes with a paddle, two life jackets and foam blocks for your roof rack.",
-    instructions: "Rinse with the hose before returning. Paddle hangs in the garage.",
+    instructions:
+      "Rinse with the hose before returning. Paddle hangs in the garage.",
   },
   {
     key: "tent",
@@ -257,7 +258,8 @@ const ITEMS: readonly Item[] = [
     image: "/images/mock/tools/pressure-washer.jpg",
     description:
       "2,000 PSI with three nozzles and a patio cleaner attachment. Perfect for decks, driveways and siding.",
-    instructions: "50 ft extension cord included. Please drain the hose after use.",
+    instructions:
+      "50 ft extension cord included. Please drain the hose after use.",
   },
   {
     key: "rider",
@@ -354,7 +356,8 @@ const ITEMS: readonly Item[] = [
     deposit: 30,
     condition: "good",
     image: "/images/mock/tools/wheelbarrow.jpg",
-    description: "6 cubic foot tray with a never-flat tire. Ideal for mulch and soil.",
+    description:
+      "6 cubic foot tray with a never-flat tire. Ideal for mulch and soil.",
   },
   {
     key: "garden-tools",
@@ -378,7 +381,8 @@ const ITEMS: readonly Item[] = [
     deposit: 40,
     condition: "good",
     image: "/images/mock/tools/Table-Rental.jpg",
-    description: "Four 6 ft folding tables. Easy to carry and they fit in an SUV.",
+    description:
+      "Four 6 ft folding tables. Easy to carry and they fit in an SUV.",
   },
   {
     key: "orchard-ladder",
@@ -603,7 +607,9 @@ async function clean(): Promise<void> {
     await tx.execute(
       sql`DELETE FROM community_networks WHERE slug = ${NETWORK_SLUG}`,
     );
-    console.log(`🧹 Removed ${removed.rowCount ?? 0} demo user(s) and their data`);
+    console.log(
+      `🧹 Removed ${removed.rowCount ?? 0} demo user(s) and their data`,
+    );
   });
 }
 
@@ -830,7 +836,9 @@ async function seed(): Promise<void> {
     transferred: boolean;
   }) {
     const { ref, paidAt, transferred } = opts;
-    const transferredAt = transferred ? new Date(paidAt.getTime() + 5 * DAY) : null;
+    const transferredAt = transferred
+      ? new Date(paidAt.getTime() + 5 * DAY)
+      : null;
     await db.insert(payments).values({
       ...ref,
       payerId: idOf(opts.payer),
@@ -872,7 +880,11 @@ async function seed(): Promise<void> {
   /** Hoador keeps the client's service fee plus 20% of the price. */
   const serviceSplit = (price: number) => {
     const fee = calculateServiceFee(price);
-    return { fee, total: price + fee, platformFee: fee + Math.round(price * 20) / 100 };
+    return {
+      fee,
+      total: price + fee,
+      platformFee: fee + Math.round(price * 20) / 100,
+    };
   };
 
   for (const s of SERVICES) {
@@ -1227,10 +1239,22 @@ async function seed(): Promise<void> {
       with: "marcus",
       listingKey: "washer",
       lines: [
-        ["jordan", 52, "Hi Marcus! Thanks for approving. Is 9am tomorrow okay for pickup?"],
-        ["marcus", 41, "9 works. It'll be by the garage with the patio cleaner attachment."],
+        [
+          "jordan",
+          52,
+          "Hi Marcus! Thanks for approving. Is 9am tomorrow okay for pickup?",
+        ],
+        [
+          "marcus",
+          41,
+          "9 works. It'll be by the garage with the patio cleaner attachment.",
+        ],
         ["jordan", 39, "Perfect, thank you!"],
-        ["marcus", 6, "Extra nozzles are in the side pocket. Have fun with the deck!"],
+        [
+          "marcus",
+          6,
+          "Extra nozzles are in the side pocket. Have fun with the deck!",
+        ],
       ] as const,
       jordanReadMinutesAgo: 30,
     },
@@ -1238,8 +1262,16 @@ async function seed(): Promise<void> {
       with: "maya",
       serviceKey: "lawn",
       lines: [
-        ["maya", 26 * 60, "See you Saturday at 9. Anything special along the back fence?"],
-        ["jordan", 25 * 60, "Just the usual. Gate code is on the booking. Thanks Maya!"],
+        [
+          "maya",
+          26 * 60,
+          "See you Saturday at 9. Anything special along the back fence?",
+        ],
+        [
+          "jordan",
+          25 * 60,
+          "Just the usual. Gate code is on the booking. Thanks Maya!",
+        ],
       ] as const,
       jordanReadMinutesAgo: 25 * 60,
     },
@@ -1277,18 +1309,28 @@ async function seed(): Promise<void> {
   // ── Ratings, computed from the released reviews just written ────────────
   for (const p of PEOPLE) {
     const id = idOf(p.key);
-    const [all] = await db.execute<{ avg: string | null; n: number }>(
-      sql`SELECT round(avg(rating)::numeric, 2)::text AS avg, count(*)::int AS n FROM blind_reviews WHERE reviewee_id = ${id} AND released_at IS NOT NULL`,
-    ).then((r) => r.rows);
+    const [all] = await db
+      .execute<{
+        avg: string | null;
+        n: number;
+      }>(
+        sql`SELECT round(avg(rating)::numeric, 2)::text AS avg, count(*)::int AS n FROM blind_reviews WHERE reviewee_id = ${id} AND released_at IS NOT NULL`,
+      )
+      .then((r) => r.rows);
     await db
       .update(user)
       .set({ reviewAggregateRating: all.avg, reviewCount: all.n })
       .where(eq(user.id, id));
 
     if (SERVICES.some((s) => s.provider === p.key)) {
-      const [svc] = await db.execute<{ avg: string | null; n: number }>(
-        sql`SELECT round(avg(rating)::numeric, 2)::text AS avg, count(*)::int AS n FROM blind_reviews WHERE reviewee_id = ${id} AND service_booking_id IS NOT NULL AND released_at IS NOT NULL`,
-      ).then((r) => r.rows);
+      const [svc] = await db
+        .execute<{
+          avg: string | null;
+          n: number;
+        }>(
+          sql`SELECT round(avg(rating)::numeric, 2)::text AS avg, count(*)::int AS n FROM blind_reviews WHERE reviewee_id = ${id} AND service_booking_id IS NOT NULL AND released_at IS NOT NULL`,
+        )
+        .then((r) => r.rows);
       await db.insert(serviceProviderProfiles).values({
         userId: id,
         bio: p.bio,
