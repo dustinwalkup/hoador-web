@@ -6,38 +6,50 @@ Everything the backend-audit fixes need done **by hand, outside the code**, when
 
 ## Environments
 
-| Env     | Neon host          | How to target it                                  |
-| ------- | ------------------ | ------------------------------------------------- |
-| dev     | `ep-lucky-block`   | uncomment its `DATABASE_URL` line in `.env.local` |
-| staging | `ep-polished-tree` | uncomment its `DATABASE_URL` line in `.env.local` |
-| prod    | _TBD_              | —                                                 |
+| Env     | Neon host                                                                            | How to target it                                                                                                                                |
+| ------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| dev     | `ep-lucky-block`                                                                     | uncomment its `DATABASE_URL` line in `.env.local`                                                                                               |
+| staging | `ep-polished-tree`                                                                   | uncomment its `DATABASE_URL` line in `.env.local`                                                                                               |
+| prod    | _TBD_ (Neon console, or the GitHub `production` environment's `DATABASE_URL` secret) | **Database Operations** workflow (`migrate`, `production`) dispatched from `develop`, or a one-off `DATABASE_URL=<prod url> bun run db:migrate` |
 
 `.env.local` holds both lines and one is commented out. **Check which host is live before every step** (`grep ^DATABASE_URL .env.local`). On 2026-09-24 a cleanup meant for staging ran against dev and matched nothing.
 
 ## Step status
 
-| #   | Step                                                                          | From          | dev                                   | staging                               | prod |
-| --- | ----------------------------------------------------------------------------- | ------------- | ------------------------------------- | ------------------------------------- | ---- |
-| B1  | Snapshot the database (Neon branch) before migrating                          | —             | —                                     | —                                     | TODO |
-| B2  | Run and triage the roadmap's ops checks 1–10                                  | Phase 0       | moot                                  | moot                                  | TODO |
-| B3  | Resolve overlapping bookings (before 0072)                                    | R-CONC-01     | DONE 2026-09-24: 4 requests cancelled | DONE 2026-09-24: 4 requests cancelled | TODO |
-| B4  | Mobile build that handles the new error codes is live                         | R-SEC-01 etc. | n/a                                   | n/a                                   | TODO |
-| M1  | `bun run db:migrate`                                                          | all           | DONE 2026-09-24 (0069–0072)           | DONE 2026-09-24 (0072)                | TODO |
-| M2  | `bun run db:migrate` for 0073 (RESTRICT money/legal FKs)                      | R-DB-01       | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO |
-| M3  | `bun run db:migrate` for 0074 (`transfer_deposit` enum value)                 | R-BIZ-04      | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO |
-| M4  | `bun run db:migrate` for 0075 (`rate_limit_buckets` table)                    | R-ARCH-07     | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO |
-| M5  | `bun run db:migrate` for 0076 (per-user conversation delete)                  | R-BIZ-09      | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO |
-| M6  | `bun run db:migrate` for 0077 (`deposit_hold_status` `placing`)               | R-PERF-05     | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO |
-| A1  | Verify `rental_requests_no_overlap` exists                                    | R-CONC-01     | DONE                                  | DONE                                  | TODO |
-| A2  | Resend failed `charge.dispute.created` webhooks (within 30 days)              | R-BIZ-06      | n/a                                   | n/a                                   | TODO |
-| A3  | Pay owners deposits captured before R-BIZ-04 (backfill)                       | R-BIZ-04      | moot (no real captures)               | moot (no real captures)               | TODO |
-| A4  | Scrub accounts deleted before R-PRIV-09 (optional)                            | R-PRIV-09     | TODO (optional)                       | TODO (optional)                       | N/A  |
-| A5  | Confirm the cron moves: a clean deploy, then an hourly run that calls payouts | R-PERF-05     | n/a                                   | TODO                                  | TODO |
-| A6  | Confirm Vercel's Git auto-deploy is off for `main`/`develop`                  | R-ARCH-06     | n/a                                   | TODO                                  | TODO |
-| A7  | Confirm exactly one deploy per push, pinned to the pushed commit              | R-ARCH-06     | n/a                                   | TODO                                  | TODO |
-| A8  | Backfill service refunds onto `payments` (fix 58972c46, 2026-10-26)           | UAT 10-26     | n/a                                   | TODO (preview 10 rows on 10-27)       | TODO |
+| #   | Step                                                                          | From          | dev                                   | staging                               | prod                                 |
+| --- | ----------------------------------------------------------------------------- | ------------- | ------------------------------------- | ------------------------------------- | ------------------------------------ |
+| B0  | Confirm prod's migration state (ends at 0066)                                 | —             | n/a                                   | n/a                                   | TODO                                 |
+| B1  | Snapshot the database (Neon branch) before migrating                          | —             | —                                     | —                                     | TODO                                 |
+| B2  | Run and triage the roadmap's ops checks 1–10                                  | Phase 0       | moot                                  | moot                                  | TODO                                 |
+| B3  | Resolve overlapping bookings (before 0072)                                    | R-CONC-01     | DONE 2026-09-24: 4 requests cancelled | DONE 2026-09-24: 4 requests cancelled | TODO                                 |
+| B4  | Mobile build that handles the new error codes is live                         | R-SEC-01 etc. | n/a                                   | n/a                                   | N/A: no app build has ever used prod |
+| B5  | Preview the Central-time deadline changes (HOA-124) on real requests          | UAT 10-24     | n/a                                   | n/a                                   | TODO                                 |
+| M1  | `bun run db:migrate` (prod: 0067–0077 in one batch)                           | all           | DONE 2026-09-24 (0069–0072)           | DONE 2026-09-24 (0072)                | TODO                                 |
+| M2  | `bun run db:migrate` for 0073 (RESTRICT money/legal FKs)                      | R-DB-01       | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO                                 |
+| M3  | `bun run db:migrate` for 0074 (`transfer_deposit` enum value)                 | R-BIZ-04      | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO                                 |
+| M4  | `bun run db:migrate` for 0075 (`rate_limit_buckets` table)                    | R-ARCH-07     | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO                                 |
+| M5  | `bun run db:migrate` for 0076 (per-user conversation delete)                  | R-BIZ-09      | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO                                 |
+| M6  | `bun run db:migrate` for 0077 (`deposit_hold_status` `placing`)               | R-PERF-05     | DONE 2026-09-24                       | DONE 2026-09-24                       | TODO                                 |
+| A1  | Verify `rental_requests_no_overlap` exists                                    | R-CONC-01     | DONE                                  | DONE                                  | TODO                                 |
+| A2  | Resend failed `charge.dispute.created` webhooks (within 30 days)              | R-BIZ-06      | n/a                                   | n/a                                   | TODO                                 |
+| A3  | Pay owners deposits captured before R-BIZ-04 (backfill)                       | R-BIZ-04      | moot (no real captures)               | moot (no real captures)               | TODO                                 |
+| A4  | Scrub accounts deleted before R-PRIV-09 (optional)                            | R-PRIV-09     | TODO (optional)                       | TODO (optional)                       | N/A                                  |
+| A5  | Confirm the cron moves: a clean deploy, then an hourly run that calls payouts | R-PERF-05     | n/a                                   | TODO                                  | TODO                                 |
+| A6  | Confirm Vercel's Git auto-deploy is off for `main`/`develop`                  | R-ARCH-06     | n/a                                   | TODO                                  | TODO                                 |
+| A7  | Confirm exactly one deploy per push, pinned to the pushed commit              | R-ARCH-06     | n/a                                   | TODO                                  | TODO                                 |
+| A8  | Backfill service refunds onto `payments` (fix 58972c46, 2026-10-26)           | UAT 10-26     | n/a                                   | TODO (preview 10 rows on 10-27)       | TODO                                 |
 
 ## Before deploying
+
+**Order: migrate prod first, then merge `develop` into `main`.** The code already on `main` keeps working against the new schema: the batch adds columns, tables, enum values and a constraint. The one exception is 0073, which makes deleting a user or listing that has payment history fail instead of cascading. That only affects an admin delete in the gap between migrating and deploying. The reverse breaks prod: the new code selects columns and tables that don't exist yet (`user.anonymized_at`, and `rate_limit_buckets`, which better-auth reads on every sign-in in production). The merge deploys on its own once CI and E2E pass on `main`, so finish M1 and A1 before merging.
+
+**B0. Migration state.** `main` ends at `0066_neighborhood_needs_notification_enums` (journal `when` 1782504312272), so prod should too. drizzle applies every migration whose `when` is newer than the table's latest `created_at`. Check before migrating:
+
+```sql
+SELECT count(*), max(created_at) FROM drizzle.__drizzle_migrations;
+```
+
+`max` should be 1782504312272. If it's newer, prod has been migrated from another branch; stop and compare before running anything. Staging reads 79 rows / 1790304829606 (0077); the one row beyond the journal's 78 entries is harmless.
 
 **B1. Snapshot.** Create a Neon branch of prod first, so a bad migration or cleanup can be undone.
 
@@ -61,20 +73,39 @@ ORDER BY a.listing_id;
 - Cancel the fewest rows that clear every pair. One request that overlaps two others clears both pairs at once.
 - Zero rows is the expected result if CONC-01 deploys before real traffic.
 
-**B4. Mobile first.** Fixes that add a new error `code` need a shipped app that handles it. See the roadmap's _Mobile client follow-ups_ table. R-SEC-01's 403 codes must at least sign the user out cleanly.
+**B4. Mobile first.** Fixes that add a new error `code` need a shipped app that handles it. See the roadmap's _Mobile client follow-ups_ table. R-SEC-01's 403 codes must at least sign the user out cleanly. N/A for this cutover: no app build has ever pointed at prod, so the web client (deployed with the API) is the only one.
+
+**B5. Central-time deadlines (HOA-124).** Rentals and bookings now use Central days for refund cutoffs, deposit holds and request expiry. Two effects on existing prod rows: rentals stored at 00:00 UTC get a ~5h longer full-refund window and their deposit hold ~5h later, and **pending requests whose start comes before their 72h expiry expire on the first hourly cron after deploy, with notifications to both parties**. Preview them, and tell the affected users if any are real:
+
+```sql
+SELECT id, start_date FROM rental_requests
+WHERE status = 'approved' AND start_date > now() AND start_date::time = '00:00';
+
+SELECT id, start_date, expires_at FROM rental_requests
+WHERE status = 'pending'
+  AND ((start_date::date + 1)::timestamp AT TIME ZONE 'America/Chicago') < (expires_at AT TIME ZONE 'UTC');
+
+SELECT id, proposed_date, proposed_time, expires_at FROM service_bookings
+WHERE status IN ('pending','payment_failed')
+  AND ((proposed_date + proposed_time::time) AT TIME ZONE 'America/Chicago') < (expires_at AT TIME ZONE 'UTC');
+```
 
 ## Deploying
 
 **M1. Migrate.** `bun run db:migrate`, after checking the host. drizzle-kit runs **every pending migration in one transaction**, so one failure rolls back the whole batch, and the plain output hides the Postgres error. If it fails, rerun with `npx drizzle-kit migrate --verbose`. The migrations the audit fixes depend on:
 
-| Migration                                | Fix       | Notes                                                                                                                                                                                                                                                                                                            |
-| ---------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0070_seed_system_user`                  | R-BIZ-06  | Idempotent (`ON CONFLICT DO NOTHING`). Nothing to prepare.                                                                                                                                                                                                                                                       |
-| `0072_rental_requests_no_overlap`        | R-CONC-01 | Needs B3 first. Installs `btree_gist`. Not in the Drizzle schema (see below).                                                                                                                                                                                                                                    |
-| `0073_restrict_financial_record_fks`     | R-DB-01   | No data prep: it only changes FK delete actions and drops NOT NULL on `dispute_financial_operations.performed_by`. Postgres truncates one constraint name to 63 chars (`rental_agreement_documents_rental_request_id_rental_requests_id`) and prints a NOTICE when the migration refers to it; that is expected. |
-| `0074_add_transfer_deposit_financial_op` | R-BIZ-04  | No data prep. A single `ALTER TYPE ... ADD VALUE`.                                                                                                                                                                                                                                                               |
-| `0076_conversation_per_user_delete`      | R-BIZ-09  | No data prep: two nullable `ADD COLUMN`s on `conversations`. Existing rows read as `NULL`, meaning "not deleted" for either party.                                                                                                                                                                               |
-| `0077_deposit_hold_placing`              | R-PERF-05 | No data prep. A single `ALTER TYPE ... ADD VALUE`; no existing row uses it.                                                                                                                                                                                                                                      |
+| Migration                                | Fix                | Notes                                                                                                                                                                                                                                                                                                            |
+| ---------------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0067_shallow_owl`                       | mobile push (F37)  | **Changes data:** deactivates duplicate active push subscriptions (keeps the newest per device) so two unique indexes can build. That's what the DAL's self-healing does on the next subscribe anyway.                                                                                                           |
+| `0068_lazy_millenium_guard`              | account deletion   | Adds `user.anonymized_at`. Nothing to prepare.                                                                                                                                                                                                                                                                   |
+| `0069_charming_mentor`                   | mobile P-E9-4      | Adds `service_bookings.accepted_at`/`declined_at` and backfills them from `updated_at` for bookings sitting in `accepted`/`declined`. Nothing to prepare.                                                                                                                                                        |
+| `0070_seed_system_user`                  | R-BIZ-06           | Idempotent (`ON CONFLICT DO NOTHING`). Nothing to prepare.                                                                                                                                                                                                                                                       |
+| `0071_apple_token_revocation`            | Sign in with Apple | Adds two nullable columns to `account`. Nothing to prepare.                                                                                                                                                                                                                                                      |
+| `0072_rental_requests_no_overlap`        | R-CONC-01          | Needs B3 first. Installs `btree_gist`. Not in the Drizzle schema (see below).                                                                                                                                                                                                                                    |
+| `0073_restrict_financial_record_fks`     | R-DB-01            | No data prep: it only changes FK delete actions and drops NOT NULL on `dispute_financial_operations.performed_by`. Postgres truncates one constraint name to 63 chars (`rental_agreement_documents_rental_request_id_rental_requests_id`) and prints a NOTICE when the migration refers to it; that is expected. |
+| `0074_add_transfer_deposit_financial_op` | R-BIZ-04           | No data prep. A single `ALTER TYPE ... ADD VALUE`.                                                                                                                                                                                                                                                               |
+| `0076_conversation_per_user_delete`      | R-BIZ-09           | No data prep: two nullable `ADD COLUMN`s on `conversations`. Existing rows read as `NULL`, meaning "not deleted" for either party.                                                                                                                                                                               |
+| `0077_deposit_hold_placing`              | R-PERF-05          | No data prep. A single `ALTER TYPE ... ADD VALUE`; no existing row uses it.                                                                                                                                                                                                                                      |
 
 ## After deploying
 

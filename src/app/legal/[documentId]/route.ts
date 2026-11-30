@@ -13,8 +13,10 @@ import {
  * A stable public link to the current version of a legal document: redirects
  * to that version's public blob PDF. Public on purpose. The mobile sign-up and
  * legal-acceptance screens link here before the user has a session, and the
- * web footer already shows these same URLs to signed-out visitors. It is also
- * the URL to give App Store Connect / Play Console as the privacy policy.
+ * web footer already shows these same URLs to signed-out visitors.
+ *
+ * /legal/privacy never reaches this handler: `legal/privacy/page.tsx` serves
+ * the policy as a web page, which is what the stores need.
  *
  * Not cached: publishing a new version must move the link at once.
  *

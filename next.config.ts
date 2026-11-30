@@ -8,7 +8,14 @@ const nextConfig: NextConfig = {
   // libvips `.so`, so the Linux function ships without libvips-cpp and every
   // route in sharp's import graph (all of /api/listings/**) crashes with a
   // dlopen failure that Next renders as a generic 500 HTML page.
-  serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core", "sharp"],
+  // `unpdf` (/legal/privacy reads the policy PDF) loads its bundled PDF.js by a
+  // dynamic import of its own subpath, which is safest left to Node.
+  serverExternalPackages: [
+    "@sparticuz/chromium",
+    "puppeteer-core",
+    "sharp",
+    "unpdf",
+  ],
   outputFileTracingIncludes: {
     "/api/internal/generate-rental-agreement": [
       "./node_modules/@sparticuz/chromium/bin/**",
