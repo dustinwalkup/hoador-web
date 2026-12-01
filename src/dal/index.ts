@@ -25,6 +25,8 @@ import { BlindReviewDAL } from "./blind-review.dal";
 import { NeighborhoodNeedsDAL } from "./neighborhood-needs.dal";
 import { RateLimitDAL } from "./rate-limit.dal";
 import { AccountDeletionDAL } from "./account-deletion.dal";
+import { ContentReportDAL } from "./content-report.dal";
+import { UserBlockDAL } from "./user-block.dal";
 
 // Create singleton instances
 export const userDAL = new UserDAL();
@@ -53,3 +55,9 @@ export const reviewEventsDAL = new ReviewEventsDAL();
 export const blindReviewDAL = new BlindReviewDAL();
 export const neighborhoodNeedsDAL = new NeighborhoodNeedsDAL();
 export const rateLimitDAL = new RateLimitDAL();
+
+// Content safety: reports (HOA-127, lane W3)
+export const contentReportDAL = new ContentReportDAL();
+
+// Content safety: blocks (HOA-127, lane W1)
+export const userBlockDAL = new UserBlockDAL();

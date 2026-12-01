@@ -25,8 +25,17 @@
  * Perishable: the two pending requests in Jordan's "Needs you" expire 60h
  * after a run, and every date is relative to today. Re-run before a shoot.
  *
- * Usage (DATABASE_URL from .env.local):
+ * `--review` seeds only what a store reviewer needs: the people, items,
+ * services, needs and message threads. It skips every rental, booking,
+ * payment and review, so nothing has a date for the business crons to act on
+ * (deposit holds, expiry, reminders, payouts to the fake Connect account) and
+ * no fake revenue reaches the admin numbers. Production runs those crons, so
+ * it takes `--review` only; `main` refuses the full set there.
+ *
+ * Usage (DATABASE_URL from .env.local; DEMO_VIEWER_PASSWORD overrides the
+ * viewer's password, DEMO_ASSET_ORIGIN the avatar host):
  *   bunx tsx src/db/seeds/app-store-demo.seed.ts
+ *   bunx tsx src/db/seeds/app-store-demo.seed.ts --review
  *   bunx tsx src/db/seeds/app-store-demo.seed.ts --clean
  */
 
@@ -66,9 +75,11 @@ import {
 
 const EMAIL_PREFIX = "dustinwalkup+demo-";
 const EMAIL_DOMAIN = "@gmail.com";
-const VIEWER_PASSWORD = "Test@123";
+const VIEWER_PASSWORD = process.env.DEMO_VIEWER_PASSWORD ?? "Test@123";
 const NETWORK_SLUG = "app-store-demo";
 const COMMUNITY_NAME = "Maple Ridge";
+/** Production's Neon host (plans/backend-audit/13-production-cutover.md). */
+const PROD_HOST_MARKER = "ep-orange-unit";
 
 /**
  * Avatars are stored absolute: the app's `Avatar` takes its URI as-is (real
@@ -615,9 +626,30 @@ async function clean(): Promise<void> {
 
 // ── Seed ────────────────────────────────────────────────────────────────────
 
-async function seed(): Promise<void> {
+/**
+ * The newest published version of each legal document on this database.
+ * Accepting anything older sends the viewer to a re-acceptance screen at
+ * sign-in (prod's privacy policy is past 1.0).
+ */
+async function currentLegalVersions(): Promise<
+  Record<"tos" | "privacy" | "community", string>
+> {
+  const rows = await db
+    .execute<{
+      id: string;
+      version: string;
+    }>(
+      sql`SELECT DISTINCT ON (id) id, version FROM legal_documents ORDER BY id, published_at DESC`,
+    )
+    .then((r) => r.rows);
+  const of = (id: string) => rows.find((r) => r.id === id)?.version ?? "1.0";
+  return { tos: of("tos"), privacy: of("privacy"), community: of("community") };
+}
+
+async function seed({ reviewOnly }: { reviewOnly: boolean }): Promise<void> {
   const now = new Date();
   const hashed = await hashPassword(VIEWER_PASSWORD);
+  const legal = await currentLegalVersions();
 
   const [network] = await db
     .insert(communityNetworks)
@@ -658,16 +690,17 @@ async function seed(): Promise<void> {
       bio: p.bio,
       image: `${ASSET_ORIGIN}${p.avatar}`,
       profileImageUrl: `${ASSET_ORIGIN}${p.avatar}`,
-      tosVersion: "1.0",
+      tosVersion: legal.tos,
       tosAcceptedAt: joined,
-      privacyVersion: "1.0",
+      privacyVersion: legal.privacy,
       privacyAcceptedAt: joined,
-      communityVersion: "1.0",
+      communityVersion: legal.community,
       communityAcceptedAt: joined,
       // Jordan reads as payout-ready so Earnings opens on "Payouts are set
       // up". The account id is fake: the Payouts tab's embedded Stripe view
-      // will fail to load for it, and nothing else here calls Stripe.
-      ...(p.key === "jordan"
+      // will fail to load for it, and nothing else here calls Stripe. Not in
+      // review mode, where a payout cron could try to transfer to it.
+      ...(p.key === "jordan" && !reviewOnly
         ? {
             stripeConnectedAccountId: "acct_demo_jordan",
             connectOnboardingComplete: true,
@@ -718,7 +751,7 @@ async function seed(): Promise<void> {
       await db.insert(userLegalAcceptances).values({
         userId: id,
         documentId,
-        version: "1.0",
+        version: legal[documentId],
         acceptedAt: joined,
         ipAddress: "127.0.0.1",
         userAgent: "app-store-demo seed",
@@ -794,371 +827,377 @@ async function seed(): Promise<void> {
   }
   console.log(`✅ ${SERVICES.length} services`);
 
-  // ── Review history ──────────────────────────────────────────────────────
-  const neighbors = PEOPLE.map((p) => p.key);
-  const clientsFor = (owner: string) =>
-    neighbors.filter((k) => k !== owner && k !== "jordan");
-  let reviewSeq = 0;
+  // Everything with a date or a payment. Review mode stops before it (see
+  // the header): the business crons would act on it, and it is fake revenue.
+  if (!reviewOnly) {
+    // ── Review history ──────────────────────────────────────────────────────
+    const neighbors = PEOPLE.map((p) => p.key);
+    const clientsFor = (owner: string) =>
+      neighbors.filter((k) => k !== owner && k !== "jordan");
+    let reviewSeq = 0;
 
-  async function review(
-    ref: { rentalId: string } | { serviceBookingId: string },
-    reviewer: string,
-    reviewee: string,
-    comment: string,
-    at: Date,
-  ) {
-    const rating = RATING_PATTERN[reviewSeq++ % RATING_PATTERN.length];
-    await db.insert(blindReviews).values({
-      ...ref,
-      reviewerId: idOf(reviewer),
-      revieweeId: idOf(reviewee),
-      rating,
-      comment,
-      submittedAt: at,
-      releasedAt: at,
-      reviewWindowEndAt: new Date(at.getTime() + 7 * DAY),
-    });
-  }
-
-  /**
-   * The charge behind a confirmed rental or booking, and its owner transfer:
-   * what Earnings (payee) and Payment history (payer) list. `platformFee` is
-   * everything Hoador keeps, so `amount - platformFee` is the owner's payout.
-   */
-  async function settle(opts: {
-    ref: { rentalId: string } | { serviceBookingId: string };
-    payer: string;
-    payee: string;
-    amount: number;
-    platformFee: number;
-    paidAt: Date;
-    /** Paid out after completion; still held while the rental is upcoming. */
-    transferred: boolean;
-  }) {
-    const { ref, paidAt, transferred } = opts;
-    const transferredAt = transferred
-      ? new Date(paidAt.getTime() + 5 * DAY)
-      : null;
-    await db.insert(payments).values({
-      ...ref,
-      payerId: idOf(opts.payer),
-      payeeId: idOf(opts.payee),
-      amount: money(opts.amount),
-      platformFee: money(opts.platformFee),
-      status: "succeeded",
-      paymentType: "rentalId" in ref ? "rental_charge" : "service_charge",
-      paidAt,
-      createdAt: paidAt,
-      updatedAt: paidAt,
-    } as typeof payments.$inferInsert);
-    const transfer = {
-      ownerTransferStatus: transferred ? "completed" : "pending",
-      payoutStatus: transferred ? "completed" : "pending",
-      // Earnings reads a completed transfer with no id as "no payout made".
-      stripeTransferId: transferred
-        ? `tr_demo_${Math.random().toString(36).slice(2, 14)}`
-        : null,
-      ownerTransferredAt: transferredAt,
-      createdAt: paidAt,
-      updatedAt: transferredAt ?? paidAt,
-    } as const;
-    if ("rentalId" in ref) {
-      await db.insert(rentalPaymentLifecycle).values({
-        rentalId: ref.rentalId,
-        ...(transferred ? { depositHoldStatus: "released" } : {}),
-        ...transfer,
-      } as typeof rentalPaymentLifecycle.$inferInsert);
-    } else {
-      await db.insert(servicePaymentLifecycle).values({
-        bookingId: ref.serviceBookingId,
-        providerPayout: money(opts.amount - opts.platformFee),
-        ...transfer,
-      } as typeof servicePaymentLifecycle.$inferInsert);
+    async function review(
+      ref: { rentalId: string } | { serviceBookingId: string },
+      reviewer: string,
+      reviewee: string,
+      comment: string,
+      at: Date,
+    ) {
+      const rating = RATING_PATTERN[reviewSeq++ % RATING_PATTERN.length];
+      await db.insert(blindReviews).values({
+        ...ref,
+        reviewerId: idOf(reviewer),
+        revieweeId: idOf(reviewee),
+        rating,
+        comment,
+        submittedAt: at,
+        releasedAt: at,
+        reviewWindowEndAt: new Date(at.getTime() + 7 * DAY),
+      });
     }
-  }
 
-  /** Hoador keeps the client's service fee plus 20% of the price. */
-  const serviceSplit = (price: number) => {
-    const fee = calculateServiceFee(price);
-    return {
-      fee,
-      total: price + fee,
-      platformFee: fee + Math.round(price * 20) / 100,
+    /**
+     * The charge behind a confirmed rental or booking, and its owner transfer:
+     * what Earnings (payee) and Payment history (payer) list. `platformFee` is
+     * everything Hoador keeps, so `amount - platformFee` is the owner's payout.
+     */
+    async function settle(opts: {
+      ref: { rentalId: string } | { serviceBookingId: string };
+      payer: string;
+      payee: string;
+      amount: number;
+      platformFee: number;
+      paidAt: Date;
+      /** Paid out after completion; still held while the rental is upcoming. */
+      transferred: boolean;
+    }) {
+      const { ref, paidAt, transferred } = opts;
+      const transferredAt = transferred
+        ? new Date(paidAt.getTime() + 5 * DAY)
+        : null;
+      await db.insert(payments).values({
+        ...ref,
+        payerId: idOf(opts.payer),
+        payeeId: idOf(opts.payee),
+        amount: money(opts.amount),
+        platformFee: money(opts.platformFee),
+        status: "succeeded",
+        paymentType: "rentalId" in ref ? "rental_charge" : "service_charge",
+        paidAt,
+        createdAt: paidAt,
+        updatedAt: paidAt,
+      } as typeof payments.$inferInsert);
+      const transfer = {
+        ownerTransferStatus: transferred ? "completed" : "pending",
+        payoutStatus: transferred ? "completed" : "pending",
+        // Earnings reads a completed transfer with no id as "no payout made".
+        stripeTransferId: transferred
+          ? `tr_demo_${Math.random().toString(36).slice(2, 14)}`
+          : null,
+        ownerTransferredAt: transferredAt,
+        createdAt: paidAt,
+        updatedAt: transferredAt ?? paidAt,
+      } as const;
+      if ("rentalId" in ref) {
+        await db.insert(rentalPaymentLifecycle).values({
+          rentalId: ref.rentalId,
+          ...(transferred ? { depositHoldStatus: "released" } : {}),
+          ...transfer,
+        } as typeof rentalPaymentLifecycle.$inferInsert);
+      } else {
+        await db.insert(servicePaymentLifecycle).values({
+          bookingId: ref.serviceBookingId,
+          providerPayout: money(opts.amount - opts.platformFee),
+          ...transfer,
+        } as typeof servicePaymentLifecycle.$inferInsert);
+      }
+    }
+
+    /** Hoador keeps the client's service fee plus 20% of the price. */
+    const serviceSplit = (price: number) => {
+      const fee = calculateServiceFee(price);
+      return {
+        fee,
+        total: price + fee,
+        platformFee: fee + Math.round(price * 20) / 100,
+      };
     };
-  };
 
-  for (const s of SERVICES) {
-    const svc = serviceIds.get(s.key)!;
-    const clients = clientsFor(s.provider);
-    for (let k = 0; k < s.history; k++) {
-      const client = clients[k % clients.length];
-      const offset = -(6 + 9 * k);
-      // Hourly history bookings run two hours.
-      const price = s.pricingType === "hourly" ? svc.price * 2 : svc.price;
-      const split = serviceSplit(price);
-      const [booking] = await db
-        .insert(serviceBookings)
-        .values({
-          listingId: svc.id,
-          requesterId: idOf(client),
-          providerId: idOf(s.provider),
-          communityId: community.id,
-          proposedDate: dayString(offset),
-          proposedTime: "10:00",
-          hours: s.pricingType === "hourly" ? "2.00" : null,
-          servicePrice: money(price),
-          serviceFee: money(split.fee),
-          totalAmount: money(split.total),
-          status: "completed",
-          paymentStatus: "succeeded",
-          acceptedAt: day(offset - 2),
-          completedAt: new Date(day(offset).getTime() + 12 * HOUR),
-          expiresAt: day(offset),
-          createdAt: day(offset - 3),
-          updatedAt: day(offset),
-        } as typeof serviceBookings.$inferInsert)
-        .returning({ id: serviceBookings.id });
-      await settle({
-        ref: { serviceBookingId: booking.id },
-        payer: client,
-        payee: s.provider,
-        amount: split.total,
-        platformFee: split.platformFee,
-        paidAt: day(offset - 2),
-        transferred: true,
-      });
-      await review(
-        { serviceBookingId: booking.id },
-        client,
-        s.provider,
-        s.comments[k % s.comments.length],
-        new Date(day(offset + 1).getTime() + 18 * HOUR),
-      );
+    for (const s of SERVICES) {
+      const svc = serviceIds.get(s.key)!;
+      const clients = clientsFor(s.provider);
+      for (let k = 0; k < s.history; k++) {
+        const client = clients[k % clients.length];
+        const offset = -(6 + 9 * k);
+        // Hourly history bookings run two hours.
+        const price = s.pricingType === "hourly" ? svc.price * 2 : svc.price;
+        const split = serviceSplit(price);
+        const [booking] = await db
+          .insert(serviceBookings)
+          .values({
+            listingId: svc.id,
+            requesterId: idOf(client),
+            providerId: idOf(s.provider),
+            communityId: community.id,
+            proposedDate: dayString(offset),
+            proposedTime: "10:00",
+            hours: s.pricingType === "hourly" ? "2.00" : null,
+            servicePrice: money(price),
+            serviceFee: money(split.fee),
+            totalAmount: money(split.total),
+            status: "completed",
+            paymentStatus: "succeeded",
+            acceptedAt: day(offset - 2),
+            completedAt: new Date(day(offset).getTime() + 12 * HOUR),
+            expiresAt: day(offset),
+            createdAt: day(offset - 3),
+            updatedAt: day(offset),
+          } as typeof serviceBookings.$inferInsert)
+          .returning({ id: serviceBookings.id });
+        await settle({
+          ref: { serviceBookingId: booking.id },
+          payer: client,
+          payee: s.provider,
+          amount: split.total,
+          platformFee: split.platformFee,
+          paidAt: day(offset - 2),
+          transferred: true,
+        });
+        await review(
+          { serviceBookingId: booking.id },
+          client,
+          s.provider,
+          s.comments[k % s.comments.length],
+          new Date(day(offset + 1).getTime() + 18 * HOUR),
+        );
+      }
     }
-  }
 
-  /** Past completed rentals of each neighbor's items, each reviewed. */
-  const RENTAL_HISTORY: Record<string, number> = {
-    kayak: 6,
-    tent: 7,
-    washer: 9,
-    rider: 4,
-    drill: 5,
-    ladder: 4,
-    trailer: 5,
-    hedge: 3,
-    tables: 4,
-    chafing: 3,
-    wheelbarrow: 2,
-    "garden-tools": 2,
-    // Jordan's own, so Earnings has a history.
-    "folding-tables": 3,
-    "orchard-ladder": 2,
-    stroller: 2,
-  };
+    /** Past completed rentals of each neighbor's items, each reviewed. */
+    const RENTAL_HISTORY: Record<string, number> = {
+      kayak: 6,
+      tent: 7,
+      washer: 9,
+      rider: 4,
+      drill: 5,
+      ladder: 4,
+      trailer: 5,
+      hedge: 3,
+      tables: 4,
+      chafing: 3,
+      wheelbarrow: 2,
+      "garden-tools": 2,
+      // Jordan's own, so Earnings has a history.
+      "folding-tables": 3,
+      "orchard-ladder": 2,
+      stroller: 2,
+    };
 
-  async function insertRental(opts: {
-    itemKey: string;
-    renter: string;
-    startOffset: number;
-    endOffset: number;
-    status: "pending" | "approved" | "completed";
-    message?: string;
-    expiresInHours?: number;
-  }) {
-    const it = itemByKey.get(opts.itemKey)!;
-    const listingId = listingIds.get(opts.itemKey)!;
-    const totalDays = opts.endOffset - opts.startOffset + 1;
-    const pricing = calculateRentalPricing({
-      listing: {
-        dailyRate: money(it.dailyRate),
-        weeklyRate: null,
-        monthlyRate: null,
-        deliveryFee: money(it.delivery?.fee ?? 0),
-        setupFee: null,
-        securityDeposit: money(it.deposit),
-      },
-      totalDays,
-      deliveryRequested: false,
-      setupRequested: false,
-    });
-    // Confirmed three days before the start, but never in the future.
-    const confirmedAt = new Date(
-      Math.min(day(opts.startOffset - 3).getTime(), Date.now() - DAY),
-    );
-    const created =
-      opts.status === "pending"
-        ? ago(3 * HOUR)
-        : new Date(confirmedAt.getTime() - DAY);
-    const [req] = await db
-      .insert(rentalRequests)
-      .values({
-        listingId,
-        renterId: idOf(opts.renter),
-        ownerId: idOf(it.owner),
-        startDate: day(opts.startOffset),
-        endDate: day(opts.endOffset),
+    async function insertRental(opts: {
+      itemKey: string;
+      renter: string;
+      startOffset: number;
+      endOffset: number;
+      status: "pending" | "approved" | "completed";
+      message?: string;
+      expiresInHours?: number;
+    }) {
+      const it = itemByKey.get(opts.itemKey)!;
+      const listingId = listingIds.get(opts.itemKey)!;
+      const totalDays = opts.endOffset - opts.startOffset + 1;
+      const pricing = calculateRentalPricing({
+        listing: {
+          dailyRate: money(it.dailyRate),
+          weeklyRate: null,
+          monthlyRate: null,
+          deliveryFee: money(it.delivery?.fee ?? 0),
+          setupFee: null,
+          securityDeposit: money(it.deposit),
+        },
         totalDays,
-        dailyRate: money(pricing.dailyRate),
-        totalAmount: money(pricing.totalAmount),
-        securityDeposit: money(pricing.securityDeposit),
         deliveryRequested: false,
-        deliveryFee: "0.00",
         setupRequested: false,
-        setupFee: "0.00",
-        serviceFee: money(pricing.serviceFee),
-        applicationFeeAmount: money(pricing.applicationFeeAmount),
-        ownerPayout: money(pricing.ownerPayout),
-        platformNetRevenue: money(pricing.platformNetRevenue),
-        message: opts.message ?? null,
-        status: opts.status,
-        paymentStatus: opts.status === "pending" ? "pending" : "succeeded",
-        approvedAt: opts.status === "pending" ? null : confirmedAt,
-        expiresAt: new Date(Date.now() + (opts.expiresInHours ?? 72) * HOUR),
-        createdAt: created,
-        updatedAt: created,
-      } as typeof rentalRequests.$inferInsert)
-      .returning({ id: rentalRequests.id });
-    if (opts.status === "pending") return { requestId: req.id, rentalId: null };
-
-    const [rental] = await db
-      .insert(rentals)
-      .values({
-        requestId: req.id,
-        listingId,
-        renterId: idOf(opts.renter),
-        ownerId: idOf(it.owner),
-        startDate: day(opts.startOffset),
-        endDate: day(opts.endOffset),
-        actualStartDate:
-          opts.status === "completed" ? day(opts.startOffset) : null,
-        actualEndDate: opts.status === "completed" ? day(opts.endOffset) : null,
-        totalAmount: money(pricing.totalAmount),
-        securityDeposit: money(pricing.securityDeposit),
-        setupRequested: false,
-        status: opts.status,
-      } as typeof rentals.$inferInsert)
-      .returning({ id: rentals.id });
-    await settle({
-      ref: { rentalId: rental.id },
-      payer: opts.renter,
-      payee: it.owner,
-      amount: pricing.totalAmount,
-      platformFee: pricing.applicationFeeAmount,
-      paidAt: confirmedAt,
-      transferred: opts.status === "completed",
-    });
-    return { requestId: req.id, rentalId: rental.id };
-  }
-
-  for (const [itemKey, count] of Object.entries(RENTAL_HISTORY)) {
-    const it = itemByKey.get(itemKey)!;
-    const renters = clientsFor(it.owner);
-    for (let k = 0; k < count; k++) {
-      const start = -(12 + 11 * k);
-      const renter = renters[(k + itemKey.length) % renters.length];
-      const { rentalId } = await insertRental({
-        itemKey,
-        renter,
-        startOffset: start,
-        endOffset: start + 1,
-        status: "completed",
       });
-      await review(
-        { rentalId: rentalId! },
-        renter,
-        it.owner,
-        RENTAL_COMMENTS[(k + itemKey.length) % RENTAL_COMMENTS.length],
-        new Date(day(start + 2).getTime() + 19 * HOUR),
+      // Confirmed three days before the start, but never in the future.
+      const confirmedAt = new Date(
+        Math.min(day(opts.startOffset - 3).getTime(), Date.now() - DAY),
       );
+      const created =
+        opts.status === "pending"
+          ? ago(3 * HOUR)
+          : new Date(confirmedAt.getTime() - DAY);
+      const [req] = await db
+        .insert(rentalRequests)
+        .values({
+          listingId,
+          renterId: idOf(opts.renter),
+          ownerId: idOf(it.owner),
+          startDate: day(opts.startOffset),
+          endDate: day(opts.endOffset),
+          totalDays,
+          dailyRate: money(pricing.dailyRate),
+          totalAmount: money(pricing.totalAmount),
+          securityDeposit: money(pricing.securityDeposit),
+          deliveryRequested: false,
+          deliveryFee: "0.00",
+          setupRequested: false,
+          setupFee: "0.00",
+          serviceFee: money(pricing.serviceFee),
+          applicationFeeAmount: money(pricing.applicationFeeAmount),
+          ownerPayout: money(pricing.ownerPayout),
+          platformNetRevenue: money(pricing.platformNetRevenue),
+          message: opts.message ?? null,
+          status: opts.status,
+          paymentStatus: opts.status === "pending" ? "pending" : "succeeded",
+          approvedAt: opts.status === "pending" ? null : confirmedAt,
+          expiresAt: new Date(Date.now() + (opts.expiresInHours ?? 72) * HOUR),
+          createdAt: created,
+          updatedAt: created,
+        } as typeof rentalRequests.$inferInsert)
+        .returning({ id: rentalRequests.id });
+      if (opts.status === "pending")
+        return { requestId: req.id, rentalId: null };
+
+      const [rental] = await db
+        .insert(rentals)
+        .values({
+          requestId: req.id,
+          listingId,
+          renterId: idOf(opts.renter),
+          ownerId: idOf(it.owner),
+          startDate: day(opts.startOffset),
+          endDate: day(opts.endOffset),
+          actualStartDate:
+            opts.status === "completed" ? day(opts.startOffset) : null,
+          actualEndDate:
+            opts.status === "completed" ? day(opts.endOffset) : null,
+          totalAmount: money(pricing.totalAmount),
+          securityDeposit: money(pricing.securityDeposit),
+          setupRequested: false,
+          status: opts.status,
+        } as typeof rentals.$inferInsert)
+        .returning({ id: rentals.id });
+      await settle({
+        ref: { rentalId: rental.id },
+        payer: opts.renter,
+        payee: it.owner,
+        amount: pricing.totalAmount,
+        platformFee: pricing.applicationFeeAmount,
+        paidAt: confirmedAt,
+        transferred: opts.status === "completed",
+      });
+      return { requestId: req.id, rentalId: rental.id };
     }
+
+    for (const [itemKey, count] of Object.entries(RENTAL_HISTORY)) {
+      const it = itemByKey.get(itemKey)!;
+      const renters = clientsFor(it.owner);
+      for (let k = 0; k < count; k++) {
+        const start = -(12 + 11 * k);
+        const renter = renters[(k + itemKey.length) % renters.length];
+        const { rentalId } = await insertRental({
+          itemKey,
+          renter,
+          startOffset: start,
+          endOffset: start + 1,
+          status: "completed",
+        });
+        await review(
+          { rentalId: rentalId! },
+          renter,
+          it.owner,
+          RENTAL_COMMENTS[(k + itemKey.length) % RENTAL_COMMENTS.length],
+          new Date(day(start + 2).getTime() + 19 * HOUR),
+        );
+      }
+    }
+
+    // ── Jordan's week ───────────────────────────────────────────────────────
+    // Needs you: a rental request on Jordan's tables and a booking request.
+    await insertRental({
+      itemKey: "folding-tables",
+      renter: "linda",
+      startOffset: 9,
+      endOffset: 10,
+      status: "pending",
+      expiresInHours: 60,
+      message:
+        "Hi Jordan! We're hosting a birthday party in the backyard. Could I borrow these for the weekend?",
+    });
+    const bikes = serviceIds.get("bikes")!;
+    const bikeFee = calculateServiceFee(bikes.price);
+    await db.insert(serviceBookings).values({
+      listingId: bikes.id,
+      requesterId: idOf("marcus"),
+      providerId: idOf("jordan"),
+      communityId: community.id,
+      proposedDate: dayString(5),
+      proposedTime: "10:00",
+      notes: "My daughter's chain keeps slipping. Could you take a look?",
+      servicePrice: money(bikes.price),
+      serviceFee: money(bikeFee),
+      totalAmount: money(bikes.price + bikeFee),
+      status: "pending",
+      expiresAt: new Date(Date.now() + 60 * HOUR),
+      createdAt: ago(5 * HOUR),
+      updatedAt: ago(5 * HOUR),
+    } as typeof serviceBookings.$inferInsert);
+
+    // Coming up: pick up Marcus's washer tomorrow, Maya mows Saturday-ish,
+    // Sofia borrows Jordan's orchard ladder later in the week.
+    await insertRental({
+      itemKey: "washer",
+      renter: "jordan",
+      startOffset: 1,
+      endOffset: 2,
+      status: "approved",
+      message: "Planning to finally clean the deck this weekend!",
+    });
+    const lawn = serviceIds.get("lawn")!;
+    const lawnFee = calculateServiceFee(lawn.price);
+    await db.insert(serviceBookings).values({
+      listingId: lawn.id,
+      requesterId: idOf("jordan"),
+      providerId: idOf("maya"),
+      communityId: community.id,
+      proposedDate: dayString(3),
+      proposedTime: "09:00",
+      notes: "Back gate code is 4321. Thanks!",
+      servicePrice: money(lawn.price),
+      serviceFee: money(lawnFee),
+      totalAmount: money(lawn.price + lawnFee),
+      status: "accepted",
+      paymentStatus: "succeeded",
+      acceptedAt: ago(1 * DAY),
+      expiresAt: ago(1 * DAY),
+      createdAt: ago(2 * DAY),
+      updatedAt: ago(1 * DAY),
+    } as typeof serviceBookings.$inferInsert);
+    await insertRental({
+      itemKey: "orchard-ladder",
+      renter: "sofia",
+      startOffset: 5,
+      endOffset: 6,
+      status: "approved",
+      message: "Time to trim the pear tree. Thanks for lending it!",
+    });
+
+    // A past rental so Jordan has a review of their own.
+    const tentRental = await insertRental({
+      itemKey: "tent",
+      renter: "jordan",
+      startOffset: -24,
+      endOffset: -23,
+      status: "completed",
+    });
+    await review(
+      { rentalId: tentRental.rentalId! },
+      "sofia",
+      "jordan",
+      "Jordan took great care of the tent and returned it early. Welcome anytime!",
+      new Date(day(-22).getTime() + 17 * HOUR),
+    );
   }
-
-  // ── Jordan's week ───────────────────────────────────────────────────────
-  // Needs you: a rental request on Jordan's tables and a booking request.
-  await insertRental({
-    itemKey: "folding-tables",
-    renter: "linda",
-    startOffset: 9,
-    endOffset: 10,
-    status: "pending",
-    expiresInHours: 60,
-    message:
-      "Hi Jordan! We're hosting a birthday party in the backyard. Could I borrow these for the weekend?",
-  });
-  const bikes = serviceIds.get("bikes")!;
-  const bikeFee = calculateServiceFee(bikes.price);
-  await db.insert(serviceBookings).values({
-    listingId: bikes.id,
-    requesterId: idOf("marcus"),
-    providerId: idOf("jordan"),
-    communityId: community.id,
-    proposedDate: dayString(5),
-    proposedTime: "10:00",
-    notes: "My daughter's chain keeps slipping. Could you take a look?",
-    servicePrice: money(bikes.price),
-    serviceFee: money(bikeFee),
-    totalAmount: money(bikes.price + bikeFee),
-    status: "pending",
-    expiresAt: new Date(Date.now() + 60 * HOUR),
-    createdAt: ago(5 * HOUR),
-    updatedAt: ago(5 * HOUR),
-  } as typeof serviceBookings.$inferInsert);
-
-  // Coming up: pick up Marcus's washer tomorrow, Maya mows Saturday-ish,
-  // Sofia borrows Jordan's orchard ladder later in the week.
-  await insertRental({
-    itemKey: "washer",
-    renter: "jordan",
-    startOffset: 1,
-    endOffset: 2,
-    status: "approved",
-    message: "Planning to finally clean the deck this weekend!",
-  });
-  const lawn = serviceIds.get("lawn")!;
-  const lawnFee = calculateServiceFee(lawn.price);
-  await db.insert(serviceBookings).values({
-    listingId: lawn.id,
-    requesterId: idOf("jordan"),
-    providerId: idOf("maya"),
-    communityId: community.id,
-    proposedDate: dayString(3),
-    proposedTime: "09:00",
-    notes: "Back gate code is 4321. Thanks!",
-    servicePrice: money(lawn.price),
-    serviceFee: money(lawnFee),
-    totalAmount: money(lawn.price + lawnFee),
-    status: "accepted",
-    paymentStatus: "succeeded",
-    acceptedAt: ago(1 * DAY),
-    expiresAt: ago(1 * DAY),
-    createdAt: ago(2 * DAY),
-    updatedAt: ago(1 * DAY),
-  } as typeof serviceBookings.$inferInsert);
-  await insertRental({
-    itemKey: "orchard-ladder",
-    renter: "sofia",
-    startOffset: 5,
-    endOffset: 6,
-    status: "approved",
-    message: "Time to trim the pear tree. Thanks for lending it!",
-  });
-
-  // A past rental so Jordan has a review of their own.
-  const tentRental = await insertRental({
-    itemKey: "tent",
-    renter: "jordan",
-    startOffset: -24,
-    endOffset: -23,
-    status: "completed",
-  });
-  await review(
-    { rentalId: tentRental.rentalId! },
-    "sofia",
-    "jordan",
-    "Jordan took great care of the tent and returned it early. Welcome anytime!",
-    new Date(day(-22).getTime() + 17 * HOUR),
-  );
 
   // ── Neighbors are looking for ───────────────────────────────────────────
   const NEEDS = [
@@ -1347,17 +1386,27 @@ async function seed(): Promise<void> {
 async function main(): Promise<void> {
   const host = (process.env.DATABASE_URL ?? "").split("@")[1]?.split("/")[0];
   const cleanOnly = process.argv.includes("--clean");
+  const review = process.argv.includes("--review");
   console.log(`\n📸 App Store demo neighborhood (${COMMUNITY_NAME})`);
-  console.log(`   database : ${host ?? "(unknown)"}\n`);
+  console.log(`   database : ${host ?? "(unknown)"}`);
+  console.log(`   mode     : ${review ? "review" : "full"}\n`);
+
+  if (host?.includes(PROD_HOST_MARKER) && !cleanOnly && !review) {
+    throw new Error(
+      "production runs the business crons; seed it with --review only",
+    );
+  }
 
   await clean();
   if (cleanOnly) return;
-  await seed();
+  await seed({ reviewOnly: review });
 
   console.log(`\n🎉 Sign in as ${emailOf("jordan")} / ${VIEWER_PASSWORD}`);
-  console.log(
-    "   Perishable: the pending requests expire in ~60h and dates are relative to today.\n",
-  );
+  if (!review) {
+    console.log(
+      "   Perishable: the pending requests expire in ~60h and dates are relative to today.\n",
+    );
+  }
 }
 
 main()

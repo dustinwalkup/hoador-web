@@ -13,6 +13,7 @@ import {
   ForbiddenError,
   ConflictError,
   NeedLimitReachedError,
+  ContentNotAllowedError,
 } from "@/dal/errors";
 
 // ── mock DAL singletons ───────────────────────────────────────────────────────
@@ -169,6 +170,26 @@ describe("createNeed", () => {
     title: "Need a drill",
     description: "Something powerful",
   };
+
+  it("rejects a blocked term in the title and saves nothing (Req 9)", async () => {
+    const err = await createNeed("user-1", {
+      ...input,
+      title: "hoadorblockedtermtest",
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ContentNotAllowedError);
+    expect(err.field).toBe("title");
+    expect(mockCreateNeed).not.toHaveBeenCalled();
+  });
+
+  it("rejects a blocked term in the description and saves nothing", async () => {
+    const err = await createNeed("user-1", {
+      ...input,
+      description: "so hoadorblockedtermtest",
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ContentNotAllowedError);
+    expect(err.field).toBe("description");
+    expect(mockCreateNeed).not.toHaveBeenCalled();
+  });
 
   it("throws ValidationError when user has no primary community", async () => {
     mockGetPrimary.mockResolvedValue(null);
@@ -387,6 +408,21 @@ describe("createNeed", () => {
 // =============================================================================
 
 describe("updateNeed", () => {
+  it.each(["title", "description"] as const)(
+    "rejects a blocked term in %s and saves nothing (Req 9)",
+    async (field) => {
+      mockGetNeedById.mockResolvedValue(OPEN_NEED);
+      const err = await updateNeed(
+        "need-1",
+        { [field]: "hoadorblockedtermtest" },
+        { userId: OPEN_NEED.createdByUserId, isAdmin: false },
+      ).catch((e) => e);
+      expect(err).toBeInstanceOf(ContentNotAllowedError);
+      expect(err.field).toBe(field);
+      expect(mockUpdateNeed).not.toHaveBeenCalled();
+    },
+  );
+
   it("throws ForbiddenError for non-owner non-admin", async () => {
     mockGetNeedById.mockResolvedValue(OPEN_NEED);
     await expect(

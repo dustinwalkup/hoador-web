@@ -1,4 +1,5 @@
 import { after } from "next/server";
+import { assertAllowedText } from "@/lib/moderation/blocked-terms";
 import {
   communityDAL,
   listingDAL,
@@ -57,6 +58,8 @@ export async function createNeed(
   userId: string,
   input: CreateNeedInput,
 ): Promise<NeighborhoodNeed> {
+  assertAllowedText({ title: input.title, description: input.description });
+
   const primary = await communityDAL.getPrimaryMembershipForUser(userId);
   if (!primary) {
     throw new ValidationError("You must belong to a community to post a need.");
@@ -100,6 +103,8 @@ export async function updateNeed(
   input: UpdateNeedInput,
   actor: { userId: string; isAdmin: boolean },
 ): Promise<NeighborhoodNeed> {
+  assertAllowedText({ title: input.title, description: input.description });
+
   const need = await neighborhoodNeedsDAL.getNeedById(id);
   if (!need) throw new ValidationError("Need not found.");
 

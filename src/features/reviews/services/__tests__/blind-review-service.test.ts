@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { BlindReviewService } from "../blind-review-service";
 import { REVIEW_WINDOW_DAYS } from "../../constants";
-import { ForbiddenError, NotFoundError, ValidationError } from "@/dal/errors";
+import {
+  ContentNotAllowedError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "@/dal/errors";
 
 /**
  * Characterization tests for the blind-review system.
@@ -140,6 +145,19 @@ describe("BlindReviewService", () => {
   });
 
   describe("submitReview", () => {
+    it("rejects a blocked term in the comment and saves nothing (Req 9)", async () => {
+      const err = await BlindReviewService.submitReview({
+        userId: "renter-1",
+        rentalId: "rental-1",
+        rating: 5,
+        comment: "hoadorblockedtermtest",
+      }).catch((e) => e);
+
+      expect(err).toBeInstanceOf(ContentNotAllowedError);
+      expect(err.field).toBe("comment");
+      expect(mockCreate).not.toHaveBeenCalled();
+    });
+
     it("rejects a non-participant without creating a review", async () => {
       nextSelect([rentalRow]);
 

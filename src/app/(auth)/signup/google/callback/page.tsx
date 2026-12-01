@@ -22,32 +22,15 @@ export default async function GoogleSignupCallback() {
     const userProfile = await userDAL.getUserById(session.user.id);
     const status = userProfile.status;
 
-    // Existing users: redirect by status and skip legal-acceptance
+    // Existing users: redirect by status and skip legal-acceptance. They keep
+    // their current photo (an admin may have cleared it), so no Google copy.
     if (status === "active") {
-      if (session.user.image) {
-        await userDAL.updateUserProfilePhoto(
-          session.user.id,
-          session.user.image,
-        );
-      }
       redirect("/dashboard");
     }
     if (status === "incomplete_profile") {
-      if (session.user.image) {
-        await userDAL.updateUserProfilePhoto(
-          session.user.id,
-          session.user.image,
-        );
-      }
       redirect("/onboarding");
     }
     if (status === "email_verified") {
-      if (session.user.image) {
-        await userDAL.updateUserProfilePhoto(
-          session.user.id,
-          session.user.image,
-        );
-      }
       redirect("/community-select");
     }
 

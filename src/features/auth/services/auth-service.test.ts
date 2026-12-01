@@ -219,7 +219,25 @@ describe("AuthService", () => {
       expect(mockUpdateUserStatus).not.toHaveBeenCalled();
     });
 
-    it("sets profile photo from Google OAuth session", async () => {
+    it("does not copy the Google photo for an existing user re-accepting documents", async () => {
+      mockGetUserById.mockResolvedValue({
+        id: "user-123",
+        status: "active",
+      });
+      mockGetSession.mockResolvedValue({
+        user: { image: "https://example.com/photo.jpg" },
+      });
+
+      await AuthService.acceptLegalDocuments("user-123", context);
+
+      expect(mockUpdateUserProfilePhoto).not.toHaveBeenCalled();
+    });
+
+    it("sets profile photo from Google OAuth session for a new signup", async () => {
+      mockGetUserById.mockResolvedValue({
+        id: "user-123",
+        status: "pending_verification",
+      });
       mockGetSession.mockResolvedValue({
         user: { image: "https://example.com/photo.jpg" },
       });

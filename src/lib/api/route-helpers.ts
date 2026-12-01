@@ -16,6 +16,7 @@ import {
   DALError,
   NotFoundError,
   ValidationError,
+  ContentNotAllowedError,
   ConflictError,
   ServiceBookingPaymentFailedError,
   ConversationArchivedError,
@@ -30,6 +31,8 @@ import {
   ServiceNotYetDueError,
   VisibilityPrimaryLockedError,
   isListingEligibilityError,
+  MessagingUnavailableError,
+  CannotBlockSelfError,
 } from "@/dal/errors";
 import { PaymentSetupRequiredError } from "@/features/payments/lib/errors";
 import { AccountDeletionBlockedError } from "@/features/users/lib/account-deletion-errors";
@@ -96,7 +99,10 @@ export function handleApiError(
     // is an expected user outcome, not an incident (P-E13-3).
     !isDisputeError(error) &&
     // A listing that failed an eligibility (re-)check is an expected refusal (BIZ-08).
-    !isListingEligibilityError(error);
+    !isListingEligibilityError(error) &&
+    // Blocking refusals are expected user outcomes (HOA-127).
+    !(error instanceof MessagingUnavailableError) &&
+    !(error instanceof CannotBlockSelfError);
 
   if (shouldCaptureError) {
     const ctx = getRequestContext();
@@ -128,6 +134,18 @@ export function handleApiError(
     );
   }
 
+  // Before the generic ValidationError branch so `code` survives.
+  if (error instanceof ContentNotAllowedError) {
+    return NextResponse.json(
+      {
+        error: error.message,
+        code: error.code,
+        details: { field: error.field },
+      },
+      { status: 400 },
+    );
+  }
+
   if (error instanceof ValidationError) {
     return NextResponse.json(
       {
@@ -149,6 +167,18 @@ export function handleApiError(
   }
 
   if (error instanceof CannotMessageSelfError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  // Content safety (HOA-127): before the generic DALError branch so `code`
+  // survives. Mobile branches on MESSAGING_UNAVAILABLE to restore the draft.
+  if (
+    error instanceof MessagingUnavailableError ||
+    error instanceof CannotBlockSelfError
+  ) {
     return NextResponse.json(
       { error: error.message, code: error.code },
       { status: error.statusCode },

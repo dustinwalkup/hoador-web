@@ -16,6 +16,7 @@ import {
 import { ForbiddenError } from "@/dal/errors";
 import { patchServiceProviderSchema } from "@/features/services/lib/service-api-schemas";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
+import { assertAllowedText } from "@/lib/moderation/blocked-terms";
 
 /**
  * Symmetric visibility (R5 + SETTINGS-004): a non-self viewer may see a
@@ -194,6 +195,7 @@ async function patchHandler(
     }
 
     const bio = sanitizeTextWithMaxLength(parsed.data.bio.trim(), 500);
+    assertAllowedText({ bio });
 
     const { error: updateErr } = await tryCatch(
       userDAL.updateUser(targetUserId, { bio }),

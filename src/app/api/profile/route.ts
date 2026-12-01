@@ -5,6 +5,7 @@ import { userDAL, communityDAL } from "@/dal";
 import { trackActivity } from "@/features/activity/lib/track-activity";
 import { updateProfileApiSchema } from "@/features/users/lib/profile.schema";
 import { isOwnProfileImagePath } from "@/features/users/lib/profile-image";
+import { assertAllowedText } from "@/lib/moderation/blocked-terms";
 import {
   handleApiError,
   parseFormData,
@@ -108,6 +109,8 @@ async function patchHandler(request: NextRequest) {
     }
 
     const { address, ...userFields } = validationResult.data;
+
+    assertAllowedText({ bio: userFields.bio });
 
     // Only the caller's own avatar blob may be saved here (SEC-11). Anything
     // else is dropped, not rejected: the upload route already set the column,

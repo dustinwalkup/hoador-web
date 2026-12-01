@@ -9,11 +9,7 @@ import {
   getCurrentUserId,
 } from "@/lib/api/route-helpers";
 import { listingDAL } from "@/dal";
-import { sendNotification } from "@/features/notifications/utils/send-notification";
-import {
-  generateListingRejectionEmailHtml,
-  generateListingRejectionEmailText,
-} from "@/features/notifications/utils/email-templates";
+import { sendListingRejectedNotification } from "@/features/listings/notifications/listing-rejected";
 import { rejectionReasonSchema } from "@/features/admin/schemas/listing-review.schema";
 import { db } from "@/db/db";
 import { user } from "@/db/schemas/user.schema";
@@ -115,41 +111,13 @@ async function postHandler(
       return NextResponse.json({ success: true });
     }
 
-    const baseUrl =
-      process.env.NEXT_PUBLIC_APP_URL || "https://hoador-web.vercel.app";
-    const garageUrl = `${baseUrl}/dashboard/listings/rentals`;
-
-    const ownerName = ownerUser.firstName || "there";
-
-    // Send notification (in-app + email)
-    await sendNotification({
-      userId: listing.owner.id,
-      type: "listing_rejected",
-      title: "Listing Needs Changes",
-      message: `Your listing "${listing.name}" requires changes before it can be approved.`,
-      data: {
-        listingId: listing.id,
-        listingName: listing.name,
-        rejectionReason: sanitizedReason,
-      },
-      linkUrl: garageUrl,
-      email: {
-        to: ownerUser.email,
-        subject: `Your listing "${listing.name}" needs changes`,
-        html: generateListingRejectionEmailHtml({
-          ownerName,
-          listingName: listing.name,
-          rejectionReason: sanitizedReason,
-          garageUrl,
-          baseUrl,
-        }),
-        text: generateListingRejectionEmailText({
-          ownerName,
-          listingName: listing.name,
-          rejectionReason: sanitizedReason,
-          garageUrl,
-        }),
-      },
+    await sendListingRejectedNotification({
+      ownerId: listing.owner.id,
+      ownerEmail: ownerUser.email,
+      ownerFirstName: ownerUser.firstName,
+      listingId: listing.id,
+      listingName: listing.name,
+      reason: sanitizedReason,
     });
 
     return NextResponse.json({ success: true });

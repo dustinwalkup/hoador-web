@@ -288,3 +288,29 @@ describe("/api/profile for an unverified email", () => {
     expect(mockUpdateUser).not.toHaveBeenCalled();
   });
 });
+
+describe("PATCH /api/profile text filter (Req 9)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetAuthenticatedUser.mockResolvedValue({ id: "user-1" });
+    mockGetUserById.mockResolvedValue({ id: "user-1", email: "o@example.com" });
+  });
+
+  it("rejects a blocked term in bio, names the field, and saves nothing", async () => {
+    const res = await PATCH(
+      new NextRequest("http://localhost/api/profile", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ bio: "hello hoadorblockedtermtest" }),
+      }),
+    );
+
+    expect(res.status).toBe(400);
+    await expect(res.json()).resolves.toMatchObject({
+      code: "CONTENT_NOT_ALLOWED",
+      details: { field: "bio" },
+    });
+    expect(mockUpdateUser).not.toHaveBeenCalled();
+    expect(mockUpdateUserPrimaryAddress).not.toHaveBeenCalled();
+  });
+});

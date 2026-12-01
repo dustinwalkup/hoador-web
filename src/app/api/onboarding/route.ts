@@ -6,6 +6,7 @@ import { getCurrentUserId } from "@/features/auth/utils/session";
 import { userDAL } from "@/dal";
 import { onboardingSchema } from "@/features/onboarding/schemas/validation";
 import { isOwnProfileImagePath } from "@/features/users/lib/profile-image";
+import { assertAllowedText } from "@/lib/moderation/blocked-terms";
 import { handleApiError, parseFormData } from "@/lib/api/route-helpers";
 
 /**
@@ -53,6 +54,8 @@ async function postHandler(request: NextRequest) {
 
     // Separate address from user profile data
     const { address, ...profileData } = validatedData;
+
+    assertAllowedText({ bio: profileData.bio });
 
     // Same rule as PATCH /api/profile (SEC-11): keep only the caller's own
     // avatar blob. An empty value is dropped too — the upload route now writes

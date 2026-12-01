@@ -1,4 +1,5 @@
 import { eq, inArray, or } from "drizzle-orm";
+import { assertAllowedText } from "@/lib/moderation/blocked-terms";
 import { db } from "@/db/db";
 import { blindReviewDAL, userDAL } from "@/dal";
 import { NotFoundError, ValidationError, ForbiddenError } from "@/dal/errors";
@@ -46,6 +47,8 @@ export class BlindReviewService {
     rating: number;
     comment?: string;
   }): Promise<{ reviewId: string }> {
+    assertAllowedText({ comment: params.comment });
+
     const booking = await BlindReviewService.resolveBooking({
       rentalId: params.rentalId,
       serviceBookingId: params.serviceBookingId,

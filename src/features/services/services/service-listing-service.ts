@@ -20,6 +20,7 @@ import {
   notifyRequesterListingLive,
 } from "@/features/neighborhood-needs/services/neighborhood-needs-service";
 import { captureNonCriticalError } from "@/lib/api/route-helpers";
+import { appendReviewScalar } from "@/lib/utils/append-review-scalar";
 
 import { uploadToBlob } from "@/services/vercel-blob";
 import {
@@ -49,15 +50,7 @@ export class ServiceListingService {
     next: string,
     label: string,
   ): string {
-    const trimmed = next.trim();
-    if (!trimmed) return existing ?? "";
-
-    const timestamp = new Date().toISOString();
-    const nextChunk = `${label} (${timestamp}): ${trimmed}`;
-
-    if (!existing || existing.trim().length === 0) return nextChunk;
-
-    return `${existing}\n\n---\n${nextChunk}`;
+    return appendReviewScalar(existing, next, label);
   }
 
   /**

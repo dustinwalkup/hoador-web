@@ -71,4 +71,8 @@ describe("notification-type-map", () => {
     expect(NOTIFICATION_TYPE_TO_CATEGORY.review_received).toBe("bookings");
     expect(NOTIFICATION_TYPE_TO_CATEGORY.system).toBe("bookings");
   });
+
+  it("maps content_removed to bookings, alongside the other moderation notices", () => {
+    expect(NOTIFICATION_TYPE_TO_CATEGORY.content_removed).toBe("bookings");
+  });
 });

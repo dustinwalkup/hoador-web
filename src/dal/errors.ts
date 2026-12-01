@@ -28,6 +28,21 @@ export class ValidationError extends DALError {
   }
 }
 
+/**
+ * Thrown when user-written text contains a blocked term (HOA-127, Req 9).
+ * `handleApiError` returns `{error, code: "CONTENT_NOT_ALLOWED", details: {field}}`.
+ */
+export class ContentNotAllowedError extends ValidationError {
+  constructor(field: string) {
+    super(
+      "This text contains language that is not allowed on Hoador. Please edit it and try again.",
+      field,
+    );
+    this.code = "CONTENT_NOT_ALLOWED";
+    this.name = "ContentNotAllowedError";
+  }
+}
+
 export class ForbiddenError extends DALError {
   constructor(message = "Forbidden") {
     super(message, "FORBIDDEN", 403);
@@ -280,5 +295,37 @@ export class CommunityNotVisibleError extends ListingEligibilityError {
   readonly code = "COMMUNITY_NOT_VISIBLE";
   constructor(message = "This listing isn't visible to you right now.") {
     super(message);
+  }
+}
+
+// ── Content safety: blocks (HOA-127, lane W1) ────────────────────────────────
+
+/**
+ * Thrown when a message can't be sent or a conversation started because a
+ * block exists between the two people, in either direction, or the recipient
+ * is suspended (Req 7.3, 5.2). The copy never says who blocked whom.
+ *
+ * 403 with `code: "MESSAGING_UNAVAILABLE"`. Not a `ForbiddenError` subclass,
+ * for the same reason as `ConversationArchivedError`: it needs its own
+ * `handleApiError` branch to keep the code.
+ */
+export class MessagingUnavailableError extends DALError {
+  constructor(message = "You can't message this person.") {
+    super(message, "MESSAGING_UNAVAILABLE", 403);
+    this.name = "MessagingUnavailableError";
+  }
+}
+
+/**
+ * Thrown when a user tries to block themselves (Req 6.5). The UI never offers
+ * it; `user_blocks_not_self` is the database backstop.
+ *
+ * 400 with `code: "CANNOT_BLOCK_SELF"`. Not a `ValidationError` subclass, so
+ * the generic validation branch can't drop the code (as `CannotMessageSelfError`).
+ */
+export class CannotBlockSelfError extends DALError {
+  constructor(message = "You can't block yourself.") {
+    super(message, "CANNOT_BLOCK_SELF", 400);
+    this.name = "CannotBlockSelfError";
   }
 }

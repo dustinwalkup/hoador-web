@@ -149,3 +149,22 @@ describe("POST /api/onboarding — profileImageUrl (SEC-11)", () => {
     expect(written()).not.toHaveProperty("profileImageUrl");
   });
 });
+
+describe("POST /api/onboarding text filter (Req 9)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetCurrentUserId.mockResolvedValue("user-1");
+  });
+
+  it("rejects a blocked term in bio, names the field, and saves nothing", async () => {
+    const res = await post({ ...BODY, bio: "about hoadorblockedtermtest" });
+
+    expect(res.status).toBe(400);
+    await expect(res.json()).resolves.toMatchObject({
+      code: "CONTENT_NOT_ALLOWED",
+      details: { field: "bio" },
+    });
+    expect(mockCompleteOnboarding).not.toHaveBeenCalled();
+    expect(mockUpdateUserPrimaryAddress).not.toHaveBeenCalled();
+  });
+});

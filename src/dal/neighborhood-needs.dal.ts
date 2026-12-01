@@ -3,6 +3,7 @@ import { BaseDAL } from "./base";
 import { ConflictError, NotFoundError } from "./errors";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
 import { type PaginatedResult, type PaginationOptions } from "./types";
+import type { DbTransaction } from "./transaction";
 import { alias } from "drizzle-orm/pg-core";
 import {
   neighborhoodNeedListings,
@@ -247,6 +248,44 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
       if (!updated) throw new NotFoundError("Need", id);
     } catch (error) {
       this.handleError(error, "softDeleteNeed");
+    }
+  }
+
+  /**
+   * Admin removal after a content report (HOA-127, Req 4.3): closed with
+   * close reason `admin` AND soft-deleted, in one statement, so the need
+   * leaves the feed, the detail and the creator's lists together.
+   * `softDeleteNeed` sets only `deleted_at`.
+   *
+   * Runs on the caller's transaction. A need its creator already deleted, or
+   * one that is gone, is left alone and reported as `{ removed: false }`; a
+   * need the creator only closed is still removed.
+   */
+  async adminRemoveNeed(
+    id: string,
+    tx: DbTransaction,
+  ): Promise<{ removed: boolean }> {
+    try {
+      const now = new Date();
+      const [removed] = await tx
+        .update(neighborhoodNeeds)
+        .set({
+          status: "closed",
+          closeReason: "admin",
+          closedAt: now,
+          deletedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(neighborhoodNeeds.id, id),
+            isNull(neighborhoodNeeds.deletedAt),
+          ),
+        )
+        .returning({ id: neighborhoodNeeds.id });
+      return { removed: removed !== undefined };
+    } catch (error) {
+      this.handleError(error, "adminRemoveNeed");
     }
   }
 
