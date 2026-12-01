@@ -14,6 +14,7 @@ import {
   userDAL,
 } from "@/dal";
 import { ForbiddenError } from "@/dal/errors";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { patchServiceProviderSchema } from "@/features/services/lib/service-api-schemas";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
 import { assertAllowedText } from "@/lib/moderation/blocked-terms";
@@ -75,6 +76,12 @@ async function getHandler(
     }
 
     const { userId: targetUserId } = await params;
+
+    // A block either way, a suspended person or no such person: the same 404
+    // (HOA-127, Req 5.1, 7.2). Before the visibility gate, whose 403 the app
+    // shows as "You can't see this profile", which would hint at the block
+    // (D-CS-11).
+    await SafetyService.assertOwnerReachable(viewerId, targetUserId, "User");
 
     const visibility = await resolveProviderProfileVisibility(
       viewerId,

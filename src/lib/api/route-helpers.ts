@@ -33,6 +33,8 @@ import {
   isListingEligibilityError,
   MessagingUnavailableError,
   CannotBlockSelfError,
+  CannotReportOwnContentError,
+  ReportAlreadyResolvedError,
 } from "@/dal/errors";
 import { PaymentSetupRequiredError } from "@/features/payments/lib/errors";
 import { AccountDeletionBlockedError } from "@/features/users/lib/account-deletion-errors";
@@ -102,7 +104,11 @@ export function handleApiError(
     !isListingEligibilityError(error) &&
     // Blocking refusals are expected user outcomes (HOA-127).
     !(error instanceof MessagingUnavailableError) &&
-    !(error instanceof CannotBlockSelfError);
+    !(error instanceof CannotBlockSelfError) &&
+    // A refused report (own content) is an expected outcome (HOA-127).
+    !(error instanceof CannotReportOwnContentError) &&
+    // So is an admin losing a resolve race to another admin (HOA-127).
+    !(error instanceof ReportAlreadyResolvedError);
 
   if (shouldCaptureError) {
     const ctx = getRequestContext();
@@ -179,6 +185,24 @@ export function handleApiError(
     error instanceof MessagingUnavailableError ||
     error instanceof CannotBlockSelfError
   ) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  // Content safety, filing a report (HOA-127): keeps CANNOT_REPORT_OWN_CONTENT.
+  // REPORT_LIMIT_REACHED is a RateLimitedError and keeps its code below.
+  if (error instanceof CannotReportOwnContentError) {
+    return NextResponse.json(
+      { error: error.message, code: error.code },
+      { status: error.statusCode },
+    );
+  }
+
+  // Content safety, resolving a report (HOA-127): keeps REPORT_ALREADY_RESOLVED,
+  // on which the admin UI refetches.
+  if (error instanceof ReportAlreadyResolvedError) {
     return NextResponse.json(
       { error: error.message, code: error.code },
       { status: error.statusCode },

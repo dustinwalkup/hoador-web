@@ -11,6 +11,7 @@ import {
 } from "drizzle-orm";
 import { BaseDAL } from "./base";
 import { NotFoundError } from "./errors";
+import type { UserBlockDAL } from "./user-block.dal";
 import {
   user,
   session,
@@ -130,6 +131,19 @@ export const BLOCKING_DISPUTE_STATUSES = [
  * Spec: hoador-mobile/specs/mobile-app/tasks/epic-02-backend-services.md § 2.6.1
  */
 export class AccountDeletionDAL extends BaseDAL {
+  /**
+   * `UserBlockDAL` is passed in (see `src/dal/index.ts`), not imported:
+   * `user-block.dal.ts` builds its status sets from this module's exports at
+   * load time, so a runtime import back would be a cycle.
+   */
+  constructor(
+    private readonly deps: {
+      userBlockDAL: Pick<UserBlockDAL, "deleteAllForUser">;
+    },
+  ) {
+    super();
+  }
+
   /**
    * Rentals in flight on either side. Status lives on `rental_requests`
    * (`rentals` is the post-approval record with no status of its own).
@@ -389,6 +403,10 @@ export class AccountDeletionDAL extends BaseDAL {
 
         // Hard-delete rows that carry PII and have no retention value.
         await tx.delete(userAddresses).where(eq(userAddresses.userId, userId));
+        // Every block the user is part of, either side (HOA-127, Req 10.1).
+        // Reports by and against them stay: the user row survives, so they
+        // still point at it (Req 10.2).
+        await this.deps.userBlockDAL.deleteAllForUser(userId, tx);
         // Apple tokens are read here, and revoked with Apple after the commit:
         // the rows that hold them are deleted next.
         const appleRows = await tx

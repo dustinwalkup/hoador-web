@@ -14,6 +14,7 @@ import {
 import { ServiceProviderBioForm } from "@/features/services/components/service-provider-bio-form";
 import { formatServiceUsd } from "@/features/services/lib/service-labels";
 import { getCurrentUserId } from "@/features/auth/utils/session";
+import { SafetyService } from "@/features/safety/services/safety-service";
 
 export const metadata = {
   title: "Service provider",
@@ -30,6 +31,16 @@ export default async function ServiceProviderProfilePage({
   const viewerId = await getCurrentUserId();
   if (!viewerId) return null;
   const isSelf = viewerId === targetUserId;
+
+  // A block either way, or a suspended person: not found, like a missing
+  // profile, checked before the visibility gate as the API does (HOA-127,
+  // Req 5.1, 7.2, D-CS-11).
+  if (
+    !isSelf &&
+    !(await SafetyService.isOwnerReachable(viewerId, targetUserId))
+  ) {
+    notFound();
+  }
 
   // Symmetric visibility (R5 + SETTINGS-004): a non-self viewer may see a
   // provider's profile only when neither has hidden the other's home

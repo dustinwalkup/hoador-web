@@ -66,6 +66,15 @@ const { mockLegalGetAllVersions, mockLegalRecordAcceptance } = vi.hoisted(
 );
 
 vi.mock("@/dal", () => ({
+  // No block and an active owner: the content-safety point check in the quote
+  // (HOA-127) passes. Its own cases live in the request-safety route tests.
+  userBlockDAL: {
+    getPairState: async () => ({
+      otherStatus: "active",
+      blockedByViewer: false,
+      blockedByOther: false,
+    }),
+  },
   auditLogDAL: { create: (...a: unknown[]) => mockAuditCreate(...a) },
   communityDAL: {
     isVisibleInCommunity: (...a: unknown[]) => mockIsVisibleInCommunity(...a),

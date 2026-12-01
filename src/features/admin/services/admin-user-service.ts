@@ -1,5 +1,6 @@
 import { userDAL, auditLogDAL } from "@/dal";
 import { ForbiddenError } from "@/dal/errors";
+import type { DbTransaction } from "@/dal/transaction";
 import type { UserStatus, UserType } from "@/dal/types";
 
 const PRIVILEGED_USER_TYPES: readonly UserType[] = ["admin", "superadmin"];
@@ -22,12 +23,20 @@ export const AdminUserService = {
    *
    * `options.existing` lets a caller that already read the target avoid a
    * second read.
+   *
+   * `options.tx` runs every write (the status, the revocations and the audit
+   * row) inside the caller's transaction, so report resolution commits or
+   * rolls back the suspension together with its claim and removal (HOA-127).
+   * The superadmin rule is checked before anything is written.
    */
   async setStatus(
     actor: AdminActor,
     targetId: string,
     status: UserStatus,
-    options?: { existing?: { userType: string; status?: string } },
+    options?: {
+      existing?: { userType: string; status?: string };
+      tx?: DbTransaction;
+    },
   ) {
     const existing = options?.existing ?? (await userDAL.getUserById(targetId));
 
@@ -40,10 +49,15 @@ export const AdminUserService = {
       );
     }
 
-    const updated = await userDAL.adminUpdateUser(targetId, { status });
+    // `tx` is passed only when there is one, so the calls without a
+    // transaction keep the exact shape the user routes have always made.
+    const tx = options?.tx;
+    const updated = tx
+      ? await userDAL.adminUpdateUser(targetId, { status }, tx)
+      : await userDAL.adminUpdateUser(targetId, { status });
 
     if (existing.status !== undefined && existing.status !== status) {
-      await auditLogDAL.create({
+      const entry = {
         entityType: "user",
         entityId: targetId,
         action: "admin.account_status_change",
@@ -53,7 +67,8 @@ export const AdminUserService = {
           previousStatus: existing.status,
           newStatus: status,
         },
-      });
+      };
+      await (tx ? auditLogDAL.create(entry, tx) : auditLogDAL.create(entry));
     }
 
     return updated;

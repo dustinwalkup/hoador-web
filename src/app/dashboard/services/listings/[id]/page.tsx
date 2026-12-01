@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { blindReviewDAL, serviceListingDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { formatServiceUsd } from "@/features/services/lib/service-labels";
 import { getCurrentUserId } from "@/features/auth/utils/session";
 import { getStripeCustomerContext } from "@/services/stripe/payment-method";
@@ -49,6 +50,15 @@ export default async function ServiceListingDetailPage({ params }: PageProps) {
     );
   }
   if (!canView) {
+    notFound();
+  }
+  // A block either way, or a suspended provider: not found, like a missing
+  // listing (HOA-127, Req 5.1, 7.2). Never folded into the visibility check
+  // (D-CS-1).
+  if (
+    !isProvider &&
+    !(await SafetyService.isOwnerReachable(userId, listing.providerId))
+  ) {
     notFound();
   }
 

@@ -28,6 +28,7 @@ import {
 import { schema } from "@/db/schemas";
 import { NotFoundError, ValidationError } from "./errors";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
+import { notBlockedWith, ownerNotSuspended } from "./safety-sql";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
 import { appendReviewScalar } from "@/lib/utils/append-review-scalar";
 import {
@@ -828,6 +829,14 @@ export class ListingDAL extends BaseDAL {
       if (!isAdmin) {
         // All non-admin users (including listing owners) only see approved listings in search
         whereConditions.push(eq(listings.approvalStatus, "approved"));
+        // Content safety (HOA-127): no listings from someone the viewer has a
+        // block with, either way (Req 7.1), or from a suspended owner
+        // (Req 5.1). `user` is the owner, joined in both the count and the page
+        // query, so the total matches the page. The admin view skips both.
+        whereConditions.push(
+          notBlockedWith(listings.ownerId, userId),
+          ownerNotSuspended(user.status),
+        );
       }
       // Admins can see all listings, so no approval status filter needed
 

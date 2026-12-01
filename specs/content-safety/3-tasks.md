@@ -1,6 +1,6 @@
 # Content Safety: Reporting and Blocking - Implementation Tasks
 
-> **Status:** Approved 2026-11-30. Wave 1 code-complete 2026-11-30 (uncommitted): web 1, 2, 4.1, 5.1–5.4, 6, 7; mobile 8–10, 11.1–11.3 (device passes owed, see the mobile micro-plan). Next: wave 2 (section 3, 4.2–4.4, 5.5–5.6).
+> **Status:** Approved 2026-11-30. Wave 1 committed (web `1bd11c1a`, mobile `2d6fe8b`). Wave 2 code-complete 2026-12-01, uncommitted: 3, 4, 5.5, 5.6. Left: 5.7, 5.8, 5.9 (wave 3), then 11.4 after the web side is on staging.
 > **Inputs:** `1-requirements.md` (approved 2026-11-30, amended at design approval), `2-design.md` (approved 2026-11-30), `4-test-plan.md` (draft; it names the test for every acceptance criterion).
 > **Linear:** HOA-127. Blocks HOA-110 and HOA-111.
 
@@ -67,60 +67,60 @@
     - Route tests: 401; 201 on a new block and 200 on a repeat; 400 `CANNOT_BLOCK_SELF`; 404 for an unknown user; 204 on unblock, repeated or not; the list has newest first and only the caller's own blocks.
     - _Requirements: 6.4, 6.5, 6.6, 8.1, 8.2, 8.4_
 
-- [ ] 3. Block and suspension enforcement
-  - [ ] 3.1 Listing search and service browse (M) _(real PG)_
+- [x] 3. Block and suspension enforcement
+  - [x] 3.1 Listing search and service browse (M) _(real PG)_
     - Add `notBlockedWith` and `ownerNotSuspended` to `listingDAL.searchListings` (`listing.dal.ts:833`; the count query and the page query share `whereConditions`) and to `serviceListingDAL.findByCommunityForBrowse` (`service-listing.dal.ts:304`). Skip both in the admin path.
     - Tests: blocker side, blocked side and an unblocked control; the count matches the page; a suspended owner is hidden; lifting the suspension restores visibility (Req 5.5); suspending through `PATCH /api/admin/users/[userId]` hides content too (Req 5.6).
     - _Requirements: 5.1, 5.5, 5.6, 7.1, 7.9, 7.10_
-  - [ ] 3.2 Needs feed and open-needs count (S) _(real PG)_
+  - [x] 3.2 Needs feed and open-needs count (S) _(real PG)_
     - Add the two predicates to `listFeed`'s `baseWhere` (`neighborhood-needs.dal.ts:319`, raw SQL) and to `countOpenVisibleNeeds` (`:740`). The count query has no user join, so suspension uses an `EXISTS`.
     - Tests: the same matrix as 3.1, for the feed and the dashboard pulse count.
     - _Requirements: 5.1, 7.1, 7.10_
-  - [ ] 3.3 Need notifications (S) _(real PG for the fan-out)_
+  - [x] 3.3 Need notifications (S) _(real PG for the fan-out)_
     - Add `notBlockedWith` to `bulkCreateForVisibleCommunity` (`notifications.dal.ts:145`) and `getPushTargetsInCommunity` (`:949-952`).
     - `linkListingToNeed` (`neighborhood-needs-service.ts:190-221`): skip the link when the two people have a block.
     - `notifyRequesterListingLive` (`:227-257`): skip the notification when the two people have a block.
     - Tests: a blocked neighbor gets neither an in-app row nor a push for a new need; an unblocked neighbor gets both.
     - _Requirements: 7.7_
-  - [ ] 3.4 Detail endpoints and pages (M)
+  - [x] 3.4 Detail endpoints and pages (M)
     - Call `assertOwnerReachable` for non-owners in `GET /api/listings/[listingId]` (after `canViewOwnerItem`), `GET /api/services/listings/[id]`, `GET /api/needs/[id]` (admins still bypass), `GET /api/services/providers/[userId]` (**before** its visibility check, so it returns 404 and not 403, D-CS-11) and `GET /api/reviews?revieweeId=`.
     - Web pages call `notFound()`: `dashboard/listings/[id]`, `.../rent`, `dashboard/services/listings/[id]`, `.../book`, `dashboard/needs/[id]`, `dashboard/services/providers/[userId]`.
     - Route tests for each endpoint: 404 in both block directions; 404 for a suspended owner; the owner still sees their own items; a review the suspended user wrote still appears on someone else's profile (Req 5.4); reviews on a blocked pair's booking detail are unaffected (Req 7.8).
     - _Requirements: 5.1, 5.4, 7.2, 7.8_
-  - [ ] 3.5 Linked listings on need detail (S)
+  - [x] 3.5 Linked listings on need detail (S)
     - `getNeedDetail` gains `viewerId`. It drops linked listings whose owner is blocked with the viewer (one `getCounterpartyIds` call) or suspended. Update both callers (the API route and the web page).
     - Tests: a blocked owner's or suspended owner's linked listing is absent; the others remain.
     - _Requirements: 5.1, 7.1_
-  - [ ] 3.6 New rental requests and bookings, plus the Req 7.6 guard (M) _(real PG for the guard, Stripe mocked)_
+  - [x] 3.6 New rental requests and bookings, plus the Req 7.6 guard (M) _(real PG for the guard, Stripe mocked)_
     - `rental-quote.ts` (after the `COMMUNITY_NOT_VISIBLE` check, `:146-156`) and `service-booking-quote.ts` (after `:111-121`): call `assertOwnerReachable`. This covers create and preview. Approve and accept are **not** touched (D-CS-1).
     - Route tests: create and preview return 404 in both block directions and for a suspended owner.
     - **Regression guard (Req 7.6):** create a pending rental request and a pending booking, then block in each direction. Approve, accept, decline and cancel still succeed. On an active rental, start, end and the condition report still succeed. On a completed one, review still succeeds. Mutation check: adding the block check to `canViewOwnerItem` must make this test fail.
     - _Requirements: 5.2, 5.3, 7.5, 7.6_
-  - [ ] 3.7 Messaging (M)
+  - [x] 3.7 Messaging (M)
     - Call `assertCanMessage` in the start-conversation path (`POST /api/messages/conversations`, before `findOrCreateConversation`) and in `sendMessageInConversation` (after `requireParticipant`, `messages.dal.ts:880-892`). It fails for a block in either direction and for a suspended recipient.
     - `getConversationDetails` returns `canReply` and `blockedByViewer` (design § 2).
     - Route tests: `MESSAGING_UNAVAILABLE` on start and on send, in both directions; the thread still loads and lists its messages; each field's value for blocker, blocked person, both-way block and suspended counterparty; unblocking restores sending.
     - _Requirements: 5.2, 7.3, 7.4, 8.2_
-  - [ ] 3.8 Account deletion removes blocks (S) _(real PG)_
+  - [x] 3.8 Account deletion removes blocks (S) _(real PG)_
     - In `accountDeletionDAL.anonymizeUser`, call `userBlockDAL.deleteAllForUser(userId, tx)` next to the existing hard deletes (`account-deletion.dal.ts:390-407`).
     - Tests: blocks on both sides are gone after deletion; reports by and against the user remain and still resolve to the anonymized user row.
     - _Requirements: 10.1, 10.2_
 
-- [ ] 4. Reporting
+- [x] 4. Reporting
   - [x] 4.1 `ContentReportDAL` (M) _(real PG)_
     - `src/dal/content-report.dal.ts`: `insertIfNoOpenDuplicate` (`ON CONFLICT DO NOTHING` on the partial index, then select the existing row), `countByReporterSince`, `listForAdmin` (open first, oldest first, cursor, filter by target type, per-target open counts), `getForAdmin`, `claimOpenForTarget(…, tx)`, `countOpen` (count and oldest), `countAgainstUser`, `countByReporter`.
     - Tests: a duplicate open report returns the existing row; a new report is allowed once the old one is resolved; ordering and filters; the claim updates only open rows.
     - _Requirements: 1.4, 1.8, 3.2, 3.6, 3.8_
-  - [ ] 4.2 Target resolution and snapshots (M)
+  - [x] 4.2 Target resolution and snapshots (M)
     - `src/features/safety/lib/report-targets.ts`: one resolver per target type using the gates in design § 2 (listing, service listing, need, review, profile, conversation). Each returns `{ownerId, ownerName, snapshot}` or throws `NotFoundError`. A conversation stores its last 50 messages.
     - Unit tests per type: visible, not visible, missing, a blocked or suspended owner, a hidden or unreleased review, a non-participant on a conversation; the snapshot shape matches `ReportSnapshot`; a review about the reporter is reportable (Req 1.13).
     - _Requirements: 1.5, 1.6, 1.7, 1.13_
-  - [ ] 4.3 `createReport` and `POST /api/reports` (M)
+  - [x] 4.3 `createReport` and `POST /api/reports` (M)
     - Zod: `targetType`, `targetId`, `reason`, `note` (≤ 1,000, required when the reason is `other`, reported as `details.field = "note"`).
     - Service: reject own content (`CANNOT_REPORT_OWN_CONTENT`); limit 20 reports in 24 hours by table count (`RateLimitedError` with `REPORT_LIMIT_REACHED`, D-CS-5); insert or return the duplicate. The response includes `reportedUser: {id, name, isBlocked}`.
     - Route tests: 201 and 200; each error code; the 21st report in 24 hours gets 429; the owner of the target is not notified (Req 1.12).
     - _Requirements: 1.2, 1.3, 1.4, 1.8, 1.9, 1.10, 1.12_
-  - [ ] 4.4 Support email for each new report (S)
+  - [x] 4.4 Support email for each new report (S)
     - `src/features/safety/notifications/report-created-email.ts`: recipient `CONTENT_REPORT_NOTIFY_EMAIL`, falling back to `support@hoador.com` (add it to `.env.example`). Subject and link to `/admin/dashboard/reports/{id}` as in design § 2. Send through `sendEmail` in `after()`. On failure, `captureNonCriticalError`.
     - Tests: the email goes out for a new report but not for a duplicate from the same reporter; a second reporter on the same target triggers another email (Req 2.4); **the HTML and text contain neither the note nor any snapshot text**; an email failure still returns 201.
     - _Requirements: 2.1, 2.2, 2.3, 2.4; NFR 3_
@@ -145,13 +145,13 @@
     - `sendContentRemovedNotification({userId, targetType, reason})` for needs, reviews and profiles, through `sendNotification` with type `content_removed`. The message carries the reason.
     - Tests: copy per target type; the in-app row is always created.
     - _Requirements: 4.3, 4.4, 4.5_
-  - [ ] 5.5 `ContentReportService.resolve` (M)
+  - [x] 5.5 `ContentReportService.resolve` (M)
     - Validation: a removal reason (`rejectionReasonSchema`) is required for removal outcomes; conversations refuse removal outcomes.
     - One transaction: claim (`REPORT_ALREADY_RESOLVED` when nothing is claimed), remove by target type, suspend through `AdminUserService.setStatus`, write `audit_logs` (`content_report.resolved`).
     - After commit: the owner notification (5.1 or 5.4 helper), and a profile-photo blob delete only when `isOwnBlobUrl`.
     - Tests: every outcome × target type; all open reports on the target are resolved together; a non-superadmin suspending an admin gets 403; concurrent resolves produce one winner and one 409; content that is already gone is resolved without error; the audit row's contents.
     - _Requirements: 3.5, 3.6, 3.7, 4.1–4.6, 5.1_
-  - [ ] 5.6 Admin report API routes (M)
+  - [x] 5.6 Admin report API routes (M)
     - `GET /api/admin/reports`, `GET /api/admin/reports/[reportId]` (the current-state reader uses no viewer filters, D-CS-13), `POST /api/admin/reports/[reportId]/resolve`. Add `openReports` to `GET /api/admin/badges`.
     - Route tests: a non-admin gets 403; list ordering, filters and the summary; detail includes the other reports on the target, the snapshot, the current state, and the counts for the reporter and the reported user; resolve error codes.
     - _Requirements: 3.1, 3.2, 3.4, 3.5, 3.8; NFR 3_

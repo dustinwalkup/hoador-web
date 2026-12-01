@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { messagesDAL } from "../index";
+import { UserBlockDAL } from "../user-block.dal";
 import { mockConversation, mockMessage } from "@/test/fixtures/messages";
 import { db } from "@/db/db";
 vi.mock("@/db/db", () => ({
@@ -24,6 +25,22 @@ vi.mock("@/db/db", () => ({
     select: vi.fn(),
   },
 }));
+
+/**
+ * The block lookup behind every send (HOA-127): no block and an active
+ * recipient unless a test says otherwise. Its SQL is proven against real
+ * Postgres in `user-block.integration.test.ts`.
+ */
+const REACHABLE = {
+  otherStatus: "active" as const,
+  blockedByViewer: false,
+  blockedByOther: false,
+};
+const mockGetPairState = vi.spyOn(UserBlockDAL.prototype, "getPairState");
+
+beforeEach(() => {
+  mockGetPairState.mockResolvedValue(REACHABLE);
+});
 
 describe("MessagesDAL", () => {
   beforeEach(() => {
@@ -1191,6 +1208,179 @@ describe("MessagesDAL", () => {
         );
 
         expect(findManyArgs().offset).toBe(expected);
+      },
+    );
+  });
+});
+
+/**
+ * HOA-127 task 3.7: no new message between two people with a block either
+ * way, or to a suspended person (Req 7.3, 5.2), on every send path; the thread
+ * still reads, with the reply state for the viewer (Req 7.4). End to end
+ * through the routes in `messaging.integration.test.ts`.
+ */
+describe("MessagesDAL — blocks and suspension (HOA-127)", () => {
+  type PairState = {
+    otherStatus?: string;
+    blockedByViewer?: boolean;
+    blockedByOther?: boolean;
+  };
+  const UNREACHABLE: [string, PairState][] = [
+    ["the sender blocked the recipient", { blockedByViewer: true }],
+    ["the recipient blocked the sender", { blockedByOther: true }],
+    [
+      "both blocked each other",
+      { blockedByViewer: true, blockedByOther: true },
+    ],
+    ["the recipient is suspended", { otherStatus: "suspended" }],
+  ];
+  const UNAVAILABLE = { code: "MESSAGING_UNAVAILABLE", statusCode: 403 };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  describe("sendMessageInConversation", () => {
+    it.each(UNREACHABLE)("refuses when %s", async (_label, state) => {
+      vi.mocked(db.query.conversations.findFirst).mockResolvedValue(
+        mockConversation as any,
+      );
+      mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state } as any);
+
+      await expect(
+        messagesDAL.sendMessageInConversation(
+          "conversation-123",
+          "user-123",
+          "hello",
+        ),
+      ).rejects.toMatchObject(UNAVAILABLE);
+      expect(mockGetPairState).toHaveBeenCalledWith("user-123", "user-456");
+      expect(db.insert).not.toHaveBeenCalled();
+    });
+
+    it("checks the participant first, so a stranger learns nothing", async () => {
+      vi.mocked(db.query.conversations.findFirst).mockResolvedValue(
+        mockConversation as any,
+      );
+      mockGetPairState.mockResolvedValue({
+        ...REACHABLE,
+        blockedByOther: true,
+      });
+
+      await expect(
+        messagesDAL.sendMessageInConversation(
+          "conversation-123",
+          "user-999",
+          "hello",
+        ),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(mockGetPairState).not.toHaveBeenCalled();
+    });
+
+    // The app shows the block banner ahead of the archived notice; unarchiving
+    // would not let the sender reply anyway.
+    it("reports the block, not the archive, when both apply", async () => {
+      vi.mocked(db.query.conversations.findFirst).mockResolvedValue({
+        ...mockConversation,
+        user1Archived: true,
+      } as any);
+      mockGetPairState.mockResolvedValue({
+        ...REACHABLE,
+        blockedByViewer: true,
+      });
+
+      await expect(
+        messagesDAL.sendMessageInConversation(
+          "conversation-123",
+          "user-123",
+          "hello",
+        ),
+      ).rejects.toMatchObject(UNAVAILABLE);
+    });
+  });
+
+  describe.each([
+    [
+      "sendMessageToUser",
+      () => messagesDAL.sendMessageToUser("user-123", "user-456", "hello"),
+    ],
+    [
+      "sendMessage",
+      () => messagesDAL.sendMessage("user-123", "user-456", "hello"),
+    ],
+  ])("%s", (_name, sendIt) => {
+    it.each(UNREACHABLE)(
+      "refuses before finding or creating a conversation when %s",
+      async (_label, state) => {
+        mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state } as any);
+
+        await expect(sendIt()).rejects.toMatchObject(UNAVAILABLE);
+        expect(mockGetPairState).toHaveBeenCalledWith("user-123", "user-456");
+        expect(db.query.conversations.findFirst).not.toHaveBeenCalled();
+        expect(db.insert).not.toHaveBeenCalled();
+      },
+    );
+
+    it("returns 404 for a recipient who doesn't exist", async () => {
+      mockGetPairState.mockResolvedValue(null);
+
+      await expect(sendIt()).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        statusCode: 404,
+      });
+      expect(db.insert).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("getConversationDetails reply state", () => {
+    beforeEach(() => {
+      vi.mocked(db.query.conversations.findFirst).mockResolvedValue({
+        ...mockConversation,
+        user1: { id: "user-123", firstName: "John", lastName: "Doe" },
+        user2: { id: "user-456", firstName: "Jane", lastName: "Smith" },
+      } as any);
+      vi.mocked(db.query.messages.findMany).mockResolvedValue([
+        { ...mockMessage, sender: { id: "user-123", firstName: "John" } },
+      ] as any);
+    });
+
+    it.each<
+      [string, PairState, { canReply: boolean; blockedByViewer: boolean }]
+    >([
+      ["nothing hides them", {}, { canReply: true, blockedByViewer: false }],
+      [
+        "the viewer blocked them",
+        { blockedByViewer: true },
+        { canReply: false, blockedByViewer: true },
+      ],
+      [
+        "they blocked the viewer",
+        { blockedByOther: true },
+        { canReply: false, blockedByViewer: false },
+      ],
+      [
+        "both blocked each other",
+        { blockedByViewer: true, blockedByOther: true },
+        { canReply: false, blockedByViewer: true },
+      ],
+      [
+        "they are suspended",
+        { otherStatus: "suspended" },
+        { canReply: false, blockedByViewer: false },
+      ],
+    ])(
+      "when %s, still lists the thread with the reply state",
+      async (_label, state, expected) => {
+        mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state } as any);
+
+        const result = await messagesDAL.getConversationDetails(
+          "conversation-123",
+          "user-123",
+        );
+
+        expect(result.messages).toHaveLength(1);
+        expect(result).toMatchObject(expected);
+        expect(mockGetPairState).toHaveBeenCalledWith("user-123", "user-456");
       },
     );
   });

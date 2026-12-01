@@ -4,7 +4,7 @@ import {
   MessagingUnavailableError,
   NotFoundError,
 } from "@/dal/errors";
-import type { BlockPairState } from "@/dal/user-block.dal";
+import { isUnreachablePair as isUnreachable } from "@/dal/user-block.dal";
 
 /** What the block confirmation sheet needs before blocking (Req 6.2, 6.3). */
 export interface BlockPreflight {
@@ -12,15 +12,6 @@ export interface BlockPreflight {
   blocked: boolean;
   /** They share a rental or booking that is pending, approved or active. */
   sharedActiveTransaction: boolean;
-}
-
-/** A block in either direction, or a suspended account, hides the other person. */
-function isUnreachable(state: BlockPairState): boolean {
-  return (
-    state.blockedByViewer ||
-    state.blockedByOther ||
-    state.otherStatus === "suspended"
-  );
 }
 
 /**
@@ -53,12 +44,24 @@ export class SafetyService {
     notFoundLabel: string,
     notFoundId?: string,
   ): Promise<void> {
-    if (viewerId === ownerId) return;
-
-    const state = await userBlockDAL.getPairState(viewerId, ownerId);
-    if (!state || isUnreachable(state)) {
+    if (!(await SafetyService.isOwnerReachable(viewerId, ownerId))) {
       throw new NotFoundError(notFoundLabel, notFoundId);
     }
+  }
+
+  /**
+   * The same check as `assertOwnerReachable`, as a boolean, for callers whose
+   * missing-item path is not a `NotFoundError`: web pages call `notFound()`,
+   * and some routes return a literal 404 body. False for an unknown owner.
+   */
+  static async isOwnerReachable(
+    viewerId: string,
+    ownerId: string,
+  ): Promise<boolean> {
+    if (viewerId === ownerId) return true;
+
+    const state = await userBlockDAL.getPairState(viewerId, ownerId);
+    return state !== null && !isUnreachable(state);
   }
 
   /**

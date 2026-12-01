@@ -176,9 +176,13 @@ export class UserDAL extends BaseDAL {
     }
   }
 
-  async getUserById(id: string): Promise<UserProfile> {
+  /**
+   * Pass `tx` to read inside a caller's transaction (it then sees that
+   * transaction's own uncommitted writes).
+   */
+  async getUserById(id: string, tx?: DbTransaction): Promise<UserProfile> {
     try {
-      const userData = await this.db.query.user.findFirst({
+      const userData = await (tx ?? this.db).query.user.findFirst({
         where: eq(user.id, id),
         with: {
           preferences: true,
@@ -607,23 +611,29 @@ export class UserDAL extends BaseDAL {
 
   /**
    * Admin-only update: status and/or userType. Caller must enforce admin auth.
+   *
+   * Pass `tx` to run inside a caller's transaction (report resolution,
+   * HOA-127). Every effect here is a database write, so a rollback leaves the
+   * status, the sessions and the push subscriptions exactly as they were.
    */
   async adminUpdateUser(
     userId: string,
     updates: AdminUpdateUserDTO,
+    tx?: DbTransaction,
   ): Promise<UserProfile> {
+    const executor = tx ?? this.db;
     try {
       if (updates.status !== undefined) {
-        await this.updateUserStatus(userId, updates.status);
+        await this.updateUserStatus(userId, updates.status, tx);
         // A suspension that leaves the sessions alive suspends nothing: they
         // refresh on use and would keep working for as long as they are used
         // (SEC-01). Covers the single-user PATCH and bulk actions alike.
         if (updates.status === "suspended" || updates.status === "inactive") {
-          await this.db.delete(session).where(eq(session.userId, userId));
+          await executor.delete(session).where(eq(session.userId, userId));
           // Each device learns it is signed out from a 401, with no cookie
           // left to unsubscribe itself, so its pushes would keep arriving
           // (UAT E2E-015). It registers again on its next sign-in.
-          await this.db
+          await executor
             .update(pushSubscriptions)
             .set({ isActive: false, updatedAt: new Date() })
             .where(
@@ -635,12 +645,13 @@ export class UserDAL extends BaseDAL {
         }
       }
       if (updates.userType !== undefined) {
-        await this.db
+        await executor
           .update(user)
           .set({ userType: updates.userType, updatedAt: new Date() })
           .where(eq(user.id, userId));
       }
-      return this.getUserById(userId);
+      // On the transaction, so the result shows its own uncommitted writes.
+      return this.getUserById(userId, tx);
     } catch (error) {
       this.handleError(error, "adminUpdateUser");
     }
@@ -1106,9 +1117,10 @@ export class UserDAL extends BaseDAL {
       | "active"
       | "inactive"
       | "suspended",
+    tx?: DbTransaction,
   ): Promise<void> {
     try {
-      await this.db
+      await (tx ?? this.db)
         .update(user)
         .set({ status, updatedAt: new Date() })
         .where(eq(user.id, userId));

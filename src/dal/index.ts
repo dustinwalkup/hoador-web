@@ -47,7 +47,6 @@ export const userActivityDAL = new UserActivityDAL();
 export const auditLogDAL = new AuditLogDAL();
 export const paymentLifecycleDAL = new PaymentLifecycleDAL();
 export const cronRunHistoryDAL = new CronRunHistoryDAL();
-export const accountDeletionDAL = new AccountDeletionDAL();
 export const serviceListingDAL = new ServiceListingDAL();
 export const serviceBookingDAL = new ServiceBookingDAL();
 export const servicePaymentLifecycleDAL = new ServicePaymentLifecycleDAL();
@@ -61,3 +60,5 @@ export const contentReportDAL = new ContentReportDAL();
 
 // Content safety: blocks (HOA-127, lane W1)
 export const userBlockDAL = new UserBlockDAL();
+// After `userBlockDAL`: account deletion removes the user's blocks (Req 10.1).
+export const accountDeletionDAL = new AccountDeletionDAL({ userBlockDAL });

@@ -197,6 +197,24 @@ export class BlindReviewDAL extends BaseDAL {
   }
 
   /**
+   * One review by id, whatever its release or hidden state; the caller decides
+   * what it may see. Used to resolve a reported review (HOA-127 task 4.2).
+   */
+  async findById(id: string): Promise<BlindReview | null> {
+    try {
+      const [review] = await this.db
+        .select()
+        .from(blindReviews)
+        .where(eq(blindReviews.id, id))
+        .limit(1);
+
+      return review ?? null;
+    } catch (error) {
+      this.handleError(error, "BlindReviewDAL.findById");
+    }
+  }
+
+  /**
    * Paginated released reviews for a user — for profile display.
    * Only released reviews that an admin has not hidden (HOA-127), newest first.
    * Optional context filter: "rental" or "service" to scope by booking type.

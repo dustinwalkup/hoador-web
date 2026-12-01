@@ -6,6 +6,7 @@ import {
 } from "@/lib/api/route-helpers";
 import { createBlindReviewSchema } from "@/features/reviews/schemas/blind-review-schema";
 import { BlindReviewService } from "@/features/reviews/services/blind-review-service";
+import { SafetyService } from "@/features/safety/services/safety-service";
 
 /**
  * POST /api/reviews
@@ -64,6 +65,12 @@ async function getHandler(request: NextRequest) {
         parseInt(searchParams.get("offset") ?? "0", 10) || 0,
         0,
       );
+
+      // Part of the profile surface: a block either way, a suspended person
+      // or no such person gets the profile route's 404 (HOA-127, Req 5.1,
+      // 7.2). Reviews the person wrote about others are untouched (Req 5.4),
+      // and so is the booking mode below (Req 7.8).
+      await SafetyService.assertOwnerReachable(userId, revieweeId, "User");
 
       const result = await BlindReviewService.getUserReviews(revieweeId, {
         limit,

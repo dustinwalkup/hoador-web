@@ -329,3 +329,52 @@ export class CannotBlockSelfError extends DALError {
     this.name = "CannotBlockSelfError";
   }
 }
+
+// ── Content safety: report resolution (HOA-127, lane W3) ─────────────────────
+
+/**
+ * Thrown when an admin resolves a report that is no longer open: another admin
+ * resolved it (and every other open report on the same target) first. The
+ * admin UI refetches on it.
+ *
+ * 409 with `code: "REPORT_ALREADY_RESOLVED"`. Not a `ConflictError` subclass,
+ * for the same reason as `ConversationArchivedError`: it needs its own
+ * `handleApiError` branch to keep the code.
+ */
+export class ReportAlreadyResolvedError extends DALError {
+  constructor(message = "This report has already been resolved.") {
+    super(message, "REPORT_ALREADY_RESOLVED", 409);
+    this.name = "ReportAlreadyResolvedError";
+  }
+}
+
+// ── Content safety: filing a report (HOA-127, lane W2) ───────────────────────
+
+/**
+ * Thrown when a member reports their own listing, service listing, need,
+ * review or profile (Req 1.2). The app never offers it, so this is a backstop.
+ *
+ * 400 with `code: "CANNOT_REPORT_OWN_CONTENT"`. Not a `ValidationError`
+ * subclass, so the generic validation branch can't drop the code.
+ */
+export class CannotReportOwnContentError extends DALError {
+  constructor(message = "You can't report your own content.") {
+    super(message, "CANNOT_REPORT_OWN_CONTENT", 400);
+    this.name = "CannotReportOwnContentError";
+  }
+}
+
+/**
+ * The daily report cap (Req 1.9, D-CS-5). A `RateLimitedError`, so
+ * `handleApiError` already returns 429 with `Retry-After` and the `code`.
+ */
+export class ReportLimitReachedError extends RateLimitedError {
+  constructor(retryAfterSeconds: number) {
+    super(
+      retryAfterSeconds,
+      "You've sent a lot of reports today. Please try again tomorrow.",
+    );
+    this.code = "REPORT_LIMIT_REACHED";
+    this.name = "ReportLimitReachedError";
+  }
+}

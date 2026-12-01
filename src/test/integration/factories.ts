@@ -400,3 +400,16 @@ export async function createBlindReview(
     .returning();
   return row;
 }
+
+/**
+ * Suspends or reactivates a user by setting `status` directly. Enough for the
+ * Req 5 visibility checks, which only read `user.status`. A test of the admin
+ * path itself (Req 5.6) goes through `AdminUserService.setStatus` instead.
+ */
+export async function suspend(userId: string) {
+  await db.update(user).set({ status: "suspended" }).where(eq(user.id, userId));
+}
+
+export async function unsuspend(userId: string) {
+  await db.update(user).set({ status: "active" }).where(eq(user.id, userId));
+}

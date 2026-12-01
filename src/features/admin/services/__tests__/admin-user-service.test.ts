@@ -95,4 +95,37 @@ describe("AdminUserService.setStatus", () => {
     expect(mockGetUserById).not.toHaveBeenCalled();
     expect(mockAuditCreate).toHaveBeenCalled();
   });
+
+  // HOA-127 task 5.5: report resolution suspends inside its own transaction,
+  // so the claim, the removal and the suspension commit or roll back together.
+  it("runs the update and the audit row on the caller's transaction", async () => {
+    const tx = { marker: "tx" } as never;
+
+    await AdminUserService.setStatus(admin, "t-1", "suspended", { tx });
+
+    expect(mockAdminUpdateUser).toHaveBeenCalledWith(
+      "t-1",
+      { status: "suspended" },
+      tx,
+    );
+    expect(mockAuditCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "admin.account_status_change" }),
+      tx,
+    );
+  });
+
+  it("refuses a non-superadmin on a transaction too, before writing", async () => {
+    mockGetUserById.mockResolvedValue({
+      id: "t-1",
+      userType: "admin",
+      status: "active",
+    });
+
+    await expect(
+      AdminUserService.setStatus(admin, "t-1", "suspended", {
+        tx: {} as never,
+      }),
+    ).rejects.toThrow(ForbiddenError);
+    expect(mockAdminUpdateUser).not.toHaveBeenCalled();
+  });
 });

@@ -15,6 +15,7 @@ import { reviewEvents } from "@/db/schemas/review-events.schema";
 import { BaseDAL } from "./base";
 import { NotFoundError } from "./errors";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
+import { notBlockedWith, ownerNotSuspended } from "./safety-sql";
 import type { PaginatedResult, PaginationOptions } from "./types";
 import type { ReviewEvent } from "./review-events.dal";
 import type { DbTransaction } from "./transaction";
@@ -368,6 +369,11 @@ export class ServiceListingDAL extends BaseDAL {
         inArray(serviceListings.communityId, visibleCommunityIds),
         eq(communityVisibility.isVisible, true),
         ownerVisibleToViewerHome(serviceListings.providerId, viewerId),
+        // Content safety (HOA-127): no services from someone the viewer has a
+        // block with, either way (Req 7.1), or from a suspended provider
+        // (Req 5.1). `user` is the provider, joined below.
+        notBlockedWith(serviceListings.providerId, viewerId),
+        ownerNotSuspended(user.status),
       ];
 
       if (filters?.categoryId) {

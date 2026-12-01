@@ -385,7 +385,9 @@ describe("NeighborhoodNeedsDAL", () => {
       // The payload never reaches the statement text — the whole point.
       expect(sql).not.toContain(value);
       expect(sql).not.toContain("DROP TABLE");
-      expect(sql).not.toContain("UNION");
+      // The probe's own text, not a bare UNION: the block filter
+      // (`notBlockedWith`, HOA-127) is a legitimate `UNION ALL`.
+      expect(sql).not.toContain("UNION SELECT NULL");
     });
 
     it("binds the visible community ids rather than interpolating them", async () => {

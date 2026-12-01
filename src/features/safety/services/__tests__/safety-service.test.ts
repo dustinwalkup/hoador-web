@@ -153,6 +153,39 @@ describe("SafetyService.assertOwnerReachable", () => {
   });
 });
 
+// The boolean twin of `assertOwnerReachable`, for callers whose missing-item
+// path isn't a `NotFoundError`: web pages (`notFound()`) and routes with a
+// literal 404 body (HOA-127 task 3.4).
+describe("SafetyService.isOwnerReachable", () => {
+  it("is true for an active owner with no block", async () => {
+    await expect(SafetyService.isOwnerReachable(V, O)).resolves.toBe(true);
+    expect(mockGetPairState).toHaveBeenCalledWith(V, O);
+  });
+
+  it.each(BLOCKED_STATES)("is false when %s", async (_l, state) => {
+    mockGetPairState.mockResolvedValue(pair(state));
+
+    await expect(SafetyService.isOwnerReachable(V, O)).resolves.toBe(false);
+  });
+
+  it("is false when the owner is suspended", async () => {
+    mockGetPairState.mockResolvedValue(pair({ otherStatus: "suspended" }));
+
+    await expect(SafetyService.isOwnerReachable(V, O)).resolves.toBe(false);
+  });
+
+  it("is false when the owner doesn't exist", async () => {
+    mockGetPairState.mockResolvedValue(null);
+
+    await expect(SafetyService.isOwnerReachable(V, O)).resolves.toBe(false);
+  });
+
+  it("is true for the owner themselves, without a lookup", async () => {
+    await expect(SafetyService.isOwnerReachable(O, O)).resolves.toBe(true);
+    expect(mockGetPairState).not.toHaveBeenCalled();
+  });
+});
+
 describe("SafetyService.assertCanMessage", () => {
   it("passes for an active recipient with no block", async () => {
     await expect(SafetyService.assertCanMessage(V, O)).resolves.toBeUndefined();

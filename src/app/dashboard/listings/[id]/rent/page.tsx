@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { listingDAL, rentalDAL, legalDocumentDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { getCurrentUser } from "@/features/auth/utils/session";
 import { LEGAL_DOCUMENT_IDS } from "@/constants/legal-documents";
 import { RentListingPageContent } from "@/features/rentals/components/rent-flow/rent-listing-page-content";
@@ -40,6 +41,11 @@ export default async function RentListingPage({
     listing.communityId,
   );
   if (!visible) notFound();
+  // A block either way, or a suspended owner: not found, like a missing
+  // listing (HOA-127, Req 5.1, 7.2, 7.5). Never folded into the visibility
+  // check (D-CS-1).
+  if (!(await SafetyService.isOwnerReachable(currentUser.id, listing.owner.id)))
+    notFound();
 
   const legalDocuments = {
     rentalAgreement: documentVersions[LEGAL_DOCUMENT_IDS.PER_RENTAL_AGREEMENT],

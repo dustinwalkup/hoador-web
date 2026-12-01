@@ -5,8 +5,12 @@ const mockDeleteListing = vi.fn();
 const mockGetById = vi.fn();
 const mockIsVisibleInCommunity = vi.fn();
 const mockAreMutuallyVisible = vi.fn();
+const mockGetPairState = vi.fn();
 
 vi.mock("@/dal", () => ({
+  userBlockDAL: {
+    getPairState: (...args: unknown[]) => mockGetPairState(...args),
+  },
   communityDAL: {
     isVisibleInCommunity: (...args: unknown[]) =>
       mockIsVisibleInCommunity(...args),
@@ -39,10 +43,12 @@ vi.mock("@walkup/walkup-utils", () => ({
 }));
 
 vi.mock("@/lib/api/route-helpers", () => ({
+  // Like the real one for a `DALError`: its status, its message.
   handleApiError: (err: unknown) => {
     const msg = err instanceof Error ? err.message : "Internal error";
+    const status = (err as { statusCode?: number })?.statusCode ?? 500;
     return new Response(JSON.stringify({ error: msg }), {
-      status: 500,
+      status,
       headers: { "Content-Type": "application/json" },
     });
   },
@@ -58,6 +64,17 @@ import { DELETE, GET } from "../route";
 const reqFor = (id = "list-1") =>
   new NextRequest(`http://localhost:3000/api/services/listings/${id}`);
 const paramsFor = (id = "list-1") => ({ params: Promise.resolve({ id }) });
+
+/** `userBlockDAL.getPairState` for the provider: no block, not suspended. */
+const REACHABLE = {
+  otherStatus: "active",
+  blockedByViewer: false,
+  blockedByOther: false,
+};
+
+beforeEach(() => {
+  mockGetPairState.mockResolvedValue(REACHABLE);
+});
 
 describe("GET /api/services/listings/[id]", () => {
   // Shaped like the DAL's `getById` row: the listing columns plus the joined
@@ -194,6 +211,40 @@ describe("GET /api/services/listings/[id]", () => {
       "viewer-1",
       "provider-1",
     );
+  });
+
+  // HOA-127 Req 7.2 and 5.1: a block either way, or a suspended provider,
+  // gets the body a missing listing gets. Proven against real Postgres in
+  // `detail-endpoints.integration.test.ts`.
+  it.each([
+    ["the viewer blocked the provider", { blockedByViewer: true }],
+    ["the provider blocked the viewer", { blockedByOther: true }],
+    [
+      "both blocked each other",
+      { blockedByViewer: true, blockedByOther: true },
+    ],
+    ["the provider is suspended", { otherStatus: "suspended" }],
+  ])("404s like a missing listing when %s", async (_label, state) => {
+    mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state });
+    const blocked = await GET(reqFor(), paramsFor());
+
+    mockGetById.mockResolvedValue(null);
+    const missing = await GET(reqFor(), paramsFor());
+
+    expect(blocked.status).toBe(404);
+    expect(await blocked.json()).toEqual(await missing.json());
+    expect(mockGetPairState).toHaveBeenCalledWith("viewer-1", "provider-1");
+  });
+
+  it("lets the provider see their own listing without a block lookup", async () => {
+    const { getCurrentUserId } = await import("@/lib/api/route-helpers");
+    vi.mocked(getCurrentUserId).mockResolvedValue("provider-1");
+    mockGetPairState.mockResolvedValue({ ...REACHABLE, blockedByOther: true });
+
+    const res = await GET(reqFor(), paramsFor());
+
+    expect(res.status).toBe(200);
+    expect(mockGetPairState).not.toHaveBeenCalled();
   });
 });
 

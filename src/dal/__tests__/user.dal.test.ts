@@ -1150,9 +1150,11 @@ describe("UserDAL", () => {
         status: "suspended",
       });
 
+      // No caller transaction: the third (`tx`) argument is undefined.
       expect(userDAL.updateUserStatus).toHaveBeenCalledWith(
         "user-123",
         "suspended",
+        undefined,
       );
       expect(result).toBeDefined();
     });

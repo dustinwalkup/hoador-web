@@ -1,4 +1,15 @@
-import { and, asc, count, eq, gte, min, ne, sql, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  DrizzleQueryError,
+  eq,
+  gte,
+  min,
+  ne,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 
 import {
   contentReportOutcomeEnum,
@@ -10,6 +21,11 @@ import {
   type NewContentReport,
 } from "@/db/schemas/safety.schema";
 import { user } from "@/db/schemas/user.schema";
+import { listings } from "@/db/schemas/listings.schema";
+import { serviceListings } from "@/db/schemas/services.schema";
+import { neighborhoodNeeds } from "@/db/schemas/neighborhood-needs.schema";
+import { blindReviews } from "@/db/schemas/blind-reviews.schema";
+import { conversations } from "@/db/schemas/messages.schema";
 
 import { BaseDAL } from "./base";
 import { ConflictError } from "./errors";
@@ -86,6 +102,43 @@ export interface AdminReportDetail {
   } | null;
 }
 
+/** A reported target as it is now (`getTargetState`, D-CS-13). */
+export interface ReportTargetState {
+  /** False when the target's row is gone (or its id can't name one). */
+  exists: boolean;
+  /**
+   * Its moderation state now. Listing: `pending_review`, `approved`,
+   * `rejected`, or `archived` once its owner archived it. Service listing:
+   * its status. Need: `open`, `closed`, `deleted` (by its creator) or
+   * `removed` (by an admin). Review: `unreleased`, `released` or `hidden`.
+   * Profile: the account status. Null for a conversation and when gone.
+   */
+  moderationState: string | null;
+  /** The owner of the target; null for a conversation and when gone. */
+  ownerId: string | null;
+  /** A listing's name, a service listing's or need's title, a profile's name. */
+  title: string | null;
+  /** A description, a review's comment or a profile's bio. */
+  text: string | null;
+  /** A review's rating. */
+  rating: number | null;
+  /** A profile's photo: the uploaded one, else the sign-in provider's. */
+  photoUrl: string | null;
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const GONE_TARGET: ReportTargetState = {
+  exists: false,
+  moderationState: null,
+  ownerId: null,
+  title: null,
+  text: null,
+  rating: null,
+  photoUrl: null,
+};
+
 const DEFAULT_PAGE_SIZE = 50;
 
 /**
@@ -118,6 +171,21 @@ const relatedReportColumns = {
  * See specs/content-safety/2-design.md § 1 `content-report.dal.ts`.
  */
 export class ContentReportDAL extends BaseDAL {
+  /**
+   * Report rows hold private text: the reporter's note, the content snapshot
+   * and the admin note (NFR 3). `DrizzleQueryError` repeats every bound value
+   * in its message and `params`, and `BaseDAL.handleError` logs the error and
+   * sends it to Sentry, so drop the values first. The driver error on `.cause`
+   * keeps its `.code` for the mapping.
+   */
+  protected override handleError(error: unknown, operation: string): never {
+    const redacted =
+      error instanceof DrizzleQueryError
+        ? new DrizzleQueryError(error.query, [], error.cause)
+        : error;
+    return super.handleError(redacted, operation);
+  }
+
   /**
    * Record a report, unless this reporter already has an open report on the
    * same target, in which case return that one (Req 1.8).
@@ -365,6 +433,151 @@ export class ContentReportDAL extends BaseDAL {
       return row.total;
     } catch (error) {
       this.handleError(error, "ContentReportDAL.countByReporter");
+    }
+  }
+
+  /**
+   * The reported target as it is NOW, for the admin detail (Req 3.4, D-CS-13):
+   * read by id with no viewer filters, so content a viewer gate would hide (a
+   * rejected listing, a suspended owner, a hidden review) still shows, with its
+   * moderation state. A conversation reports only whether it still exists.
+   */
+  async getTargetState(
+    targetType: ContentReportTargetType,
+    targetId: string,
+  ): Promise<ReportTargetState> {
+    // Every target but a profile has a uuid id. Anything else names nothing,
+    // and Postgres would reject it outright rather than find no row.
+    if (targetType !== "profile" && !UUID_PATTERN.test(targetId)) {
+      return GONE_TARGET;
+    }
+    try {
+      switch (targetType) {
+        case "listing": {
+          const [row] = await this.db
+            .select({
+              ownerId: listings.ownerId,
+              title: listings.name,
+              text: listings.description,
+              approvalStatus: listings.approvalStatus,
+              isActive: listings.isActive,
+            })
+            .from(listings)
+            .where(eq(listings.id, targetId))
+            .limit(1);
+          if (!row) return GONE_TARGET;
+          return {
+            ...GONE_TARGET,
+            exists: true,
+            moderationState: row.isActive ? row.approvalStatus : "archived",
+            ownerId: row.ownerId,
+            title: row.title,
+            text: row.text,
+          };
+        }
+        case "service_listing": {
+          const [row] = await this.db
+            .select({
+              ownerId: serviceListings.providerId,
+              title: serviceListings.title,
+              text: serviceListings.description,
+              status: serviceListings.status,
+            })
+            .from(serviceListings)
+            .where(eq(serviceListings.id, targetId))
+            .limit(1);
+          if (!row) return GONE_TARGET;
+          return {
+            ...GONE_TARGET,
+            exists: true,
+            moderationState: row.status,
+            ownerId: row.ownerId,
+            title: row.title,
+            text: row.text,
+          };
+        }
+        case "need": {
+          const [row] = await this.db
+            .select({
+              ownerId: neighborhoodNeeds.createdByUserId,
+              title: neighborhoodNeeds.title,
+              text: neighborhoodNeeds.description,
+              status: neighborhoodNeeds.status,
+              closeReason: neighborhoodNeeds.closeReason,
+              deletedAt: neighborhoodNeeds.deletedAt,
+            })
+            .from(neighborhoodNeeds)
+            .where(eq(neighborhoodNeeds.id, targetId))
+            .limit(1);
+          if (!row) return GONE_TARGET;
+          const deletedAs = row.closeReason === "admin" ? "removed" : "deleted";
+          return {
+            ...GONE_TARGET,
+            exists: true,
+            moderationState: row.deletedAt ? deletedAs : row.status,
+            ownerId: row.ownerId,
+            title: row.title,
+            text: row.text,
+          };
+        }
+        case "review": {
+          const [row] = await this.db
+            .select({
+              ownerId: blindReviews.reviewerId,
+              text: blindReviews.comment,
+              rating: blindReviews.rating,
+              releasedAt: blindReviews.releasedAt,
+              hiddenAt: blindReviews.hiddenAt,
+            })
+            .from(blindReviews)
+            .where(eq(blindReviews.id, targetId))
+            .limit(1);
+          if (!row) return GONE_TARGET;
+          const visibleAs = row.releasedAt ? "released" : "unreleased";
+          return {
+            ...GONE_TARGET,
+            exists: true,
+            moderationState: row.hiddenAt ? "hidden" : visibleAs,
+            ownerId: row.ownerId,
+            text: row.text,
+            rating: row.rating,
+          };
+        }
+        case "profile": {
+          const [row] = await this.db
+            .select({
+              ownerId: user.id,
+              title: user.name,
+              text: user.bio,
+              status: user.status,
+              profileImageUrl: user.profileImageUrl,
+              image: user.image,
+            })
+            .from(user)
+            .where(eq(user.id, targetId))
+            .limit(1);
+          if (!row) return GONE_TARGET;
+          return {
+            ...GONE_TARGET,
+            exists: true,
+            moderationState: row.status,
+            ownerId: row.ownerId,
+            title: row.title,
+            text: row.text,
+            photoUrl: row.profileImageUrl ?? row.image,
+          };
+        }
+        case "conversation": {
+          const [row] = await this.db
+            .select({ id: conversations.id })
+            .from(conversations)
+            .where(eq(conversations.id, targetId))
+            .limit(1);
+          return row ? { ...GONE_TARGET, exists: true } : GONE_TARGET;
+        }
+      }
+    } catch (error) {
+      this.handleError(error, "ContentReportDAL.getTargetState");
     }
   }
 

@@ -41,6 +41,19 @@ export interface BlockPairState {
 }
 
 /**
+ * A block in either direction, or a suspended account, hides the other person
+ * (Req 5, 7). The one definition, shared by `SafetyService`'s point checks and
+ * the message send paths in `MessagesDAL`.
+ */
+export function isUnreachablePair(state: BlockPairState): boolean {
+  return (
+    state.blockedByViewer ||
+    state.blockedByOther ||
+    state.otherStatus === "suspended"
+  );
+}
+
+/**
  * A rental or booking "pending, approved or active" for the block preflight
  * warning (Req 6.3). These are the account-deletion blocker sets (D-E2-8)
  * plus `pending`, which deletion counts separately: an unanswered request is
