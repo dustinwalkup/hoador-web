@@ -34,8 +34,9 @@ export class ValidationError extends DALError {
  */
 export class ContentNotAllowedError extends ValidationError {
   constructor(field: string) {
+    // Req 9.2 copy, verbatim.
     super(
-      "This text contains language that is not allowed on Hoador. Please edit it and try again.",
+      "Please reword this. It contains language that isn't allowed on Hoador.",
       field,
     );
     this.code = "CONTENT_NOT_ALLOWED";

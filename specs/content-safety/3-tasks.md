@@ -1,6 +1,6 @@
 # Content Safety: Reporting and Blocking - Implementation Tasks
 
-> **Status:** Approved 2026-11-30. Web sections 1-7 and mobile 8-11.3 code-complete. Committed: wave 1 (web `1bd11c1a`, mobile `2d6fe8b`), wave 2 (web `7cdf5f51`). Wave 3 (5.7-5.9) done 2026-12-01, uncommitted. Left: deploy 0078 and web to staging, mobile integration pass, then 11.4.
+> **Status:** Approved 2026-11-30. Web sections 1-7 and mobile 8-11.3 code-complete. Committed: wave 1 (web `1bd11c1a`, mobile `2d6fe8b`), wave 2 (web `7cdf5f51`), wave 3 (web `fd3b1bf5`). 0078 and the web change on staging 2026-12-01. Mobile on staging by iOS OTA (`c7725f69`) and the device pass on iPhone passed 2026-12-01 (report a listing, admin removal, block from a chat incl. the shared-rental notice, Blocked people, unblock). 11.4 done 2026-12-01 (E2E-018 and SAFETY-001 to 019; launch minimum 157 to 171), uncommitted in hoador-mobile, with the Req 9.2 filter copy fix in web `src/dal/errors.ts` (uncommitted). Left: the UAT run, the NFR 2 perf check, prod (cutover M7) before submission. No Android device pass (user decision 2026-12-01).
 > **Inputs:** `1-requirements.md` (approved 2026-11-30, amended at design approval), `2-design.md` (approved 2026-11-30), `4-test-plan.md` (draft; it names the test for every acceptance criterion).
 > **Linear:** HOA-127. Blocks HOA-110 and HOA-111.
 
@@ -232,7 +232,7 @@
     - Tests: shown and hidden on self; the after-block behavior on each surface.
     - _Requirements: 1.1, 1.2, 6.1_
 
-- [ ] 11. Conversation, Settings and forms
+- [x] 11. Conversation, Settings and forms
   - [x] 11.1 Conversation reply state (S)
     - Replace the archived switch at `conversation-screen.tsx:230-252` with the four-step order: `blockedByViewer` → "You blocked [name]." plus an Unblock button; `!canReply` → "You can't reply to this conversation."; `archived` → the existing notice; otherwise the composer.
     - On send, `MESSAGING_UNAVAILABLE` restores the draft, refetches details and shows the toast "You can't message this person." `message-composer-sheet.tsx` handles the same code with the toast.
@@ -247,7 +247,7 @@
     - `ReviewSheet` gains `commentError?: string`. `BookingReviewPanel.onError` keeps the sheet open and passes the message when the code is `CONTENT_NOT_ALLOWED`. Every other validation error keeps today's behavior.
     - Tests: the review sheet shows the error under the comment; the need form, profile edit and onboarding each place a `CONTENT_NOT_ALLOWED` error under the named field (they use `placeFieldErrors` already, so these are test-only unless one fails).
     - _Requirements: 9.2_
-  - [ ] 11.4 UAT cases for the SAFETY category (M)
+  - [x] 11.4 UAT cases for the SAFETY category (M)
     - `docs/uat/tools/uat-sync.mjs`: add the `SAFETY` prefix (milestone "10 · Security & privacy"), and add `SAFETY` to `LAUNCH_TIER2_CATEGORIES` so its P1 tests join the launch minimum.
     - Write E2E-017 and SAFETY-001 to SAFETY-019 in `UAT_TEST_CASES.md`, per `4-test-plan.md` § 9, in the suite's existing format. Write them after 8 to 11.3, so the steps match the real screens. Take IDs from `uat-sync.mjs next-id`.
     - `uat-sync.mjs validate` passes. Regenerate the run sheet (keeping results) and the Linear CSV. `uat-sync.mjs launch` lists the new launch-minimum tests.

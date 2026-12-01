@@ -117,7 +117,9 @@ describe("handleApiError with ContentNotAllowedError", () => {
     const body = await res.json();
     expect(body.code).toBe("CONTENT_NOT_ALLOWED");
     expect(body.details).toEqual({ field: "bio" });
-    expect(typeof body.error).toBe("string");
-    expect(body.error).not.toMatch(/[–—]/);
+    // Req 9.2 copy, verbatim: the app shows it under the field.
+    expect(body.error).toBe(
+      "Please reword this. It contains language that isn't allowed on Hoador.",
+    );
   });
 });

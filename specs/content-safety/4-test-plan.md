@@ -52,7 +52,7 @@ Three questions decide how each requirement is tested:
 **Staging (UAT)**
 
 - Personas from `hoador-mobile/docs/uat/UAT_TEST_PLAN.md`: **A** (New Renter) and **B** (Established Owner) in the same community, each with a password login so two devices can be signed in at once. **Admin** on the web admin.
-- **Support email:** set `CONTENT_REPORT_NOTIFY_EMAIL` on staging to an inbox the tester can read, so staging emails don't go to real support.
+- **Support email:** report emails go to support@hoador.com on every environment, staging included (decided 2026-12-01). `CONTENT_REPORT_NOTIFY_EMAIL` can override it later. The tester needs access to that inbox.
 - **Shared rental:** a pending request, an approved rental and an active rental between A and B, for SAFETY-009. The lifecycle fixture seed already creates these; see `staging-uat-accounts` in memory.
 
 ## 4. Mocks and stubs
