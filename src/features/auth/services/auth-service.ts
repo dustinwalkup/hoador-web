@@ -99,10 +99,13 @@ export class AuthService {
       await userDAL.updateUserStatus(userId, "email_verified");
     }
 
-    // Set user profile photo if available from Google OAuth
-    const session = await getSession();
-    if (session?.user?.image) {
-      await userDAL.updateUserProfilePhoto(userId, session.user.image);
+    // Copy the Google photo only on a brand-new signup. An existing user keeps
+    // their current photo, or the empty one an admin cleared (HOA-127, D-CS-12).
+    if (isNewSignup) {
+      const session = await getSession();
+      if (session?.user?.image) {
+        await userDAL.updateUserProfilePhoto(userId, session.user.image);
+      }
     }
 
     return { redirect: "/community-select", isNewSignup };

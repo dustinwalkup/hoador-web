@@ -36,8 +36,12 @@ const mockGetVisibleCommunityIds = vi.fn();
 const mockIsVisibleInCommunity = vi.fn();
 const mockAreMutuallyVisible = vi.fn();
 const mockGetUserPrimaryLocation = vi.fn();
+const mockGetPairState = vi.fn();
 
 vi.mock("@/dal", () => ({
+  userBlockDAL: {
+    getPairState: (...a: unknown[]) => mockGetPairState(...a),
+  },
   neighborhoodNeedsDAL: {
     getNeedDetail: (...a: unknown[]) => mockGetNeedDetail(...a),
     getUserPrimaryLocation: (...a: unknown[]) =>
@@ -84,6 +88,13 @@ const OPEN_NEED_DETAIL = {
 
 const params = (id: string) => ({ params: Promise.resolve({ id }) });
 
+/** `userBlockDAL.getPairState` for the creator: no block, not suspended. */
+const REACHABLE = {
+  otherStatus: "active",
+  blockedByViewer: false,
+  blockedByOther: false,
+};
+
 function getReq(id: string) {
   return new NextRequest(`http://localhost/api/needs/${id}`);
 }
@@ -109,6 +120,7 @@ beforeEach(() => {
   mockIsVisibleInCommunity.mockResolvedValue(true);
   mockAreMutuallyVisible.mockResolvedValue(true);
   mockGetUserPrimaryLocation.mockResolvedValue(null);
+  mockGetPairState.mockResolvedValue(REACHABLE);
   mockUpdateNeed.mockResolvedValue({ ...OPEN_NEED_DETAIL, title: "Updated" });
   mockDeleteNeed.mockResolvedValue(undefined);
 });
@@ -162,6 +174,20 @@ describe("GET /api/needs/[id]", () => {
     expect(res.status).toBe(200);
   });
 
+  // HOA-127 task 3.5: linked listings are filtered for this viewer's blocks.
+  it("asks for the need's detail as seen by the viewer", async () => {
+    mockGetAuthenticatedUserResponse.mockResolvedValue(AUTH_OTHER);
+    const location = { latitude: 39.1, longitude: -94.6 };
+    mockGetUserPrimaryLocation.mockResolvedValue(location);
+    const { GET } = await import("../route");
+    await GET(getReq("need-1"), params("need-1"));
+    expect(mockGetNeedDetail).toHaveBeenCalledWith(
+      "need-1",
+      location,
+      "user-2",
+    );
+  });
+
   it("returns 404 when the CREATOR is no longer visible even if the viewer is (symmetric leak guard)", async () => {
     mockGetAuthenticatedUserResponse.mockResolvedValue(AUTH_OTHER);
     // viewer (user-2) visible, but creator (user-1) is NOT visible → fail-closed
@@ -192,6 +218,43 @@ describe("GET /api/needs/[id]", () => {
     const res = await GET(getReq("need-1"), params("need-1"));
     expect(res.status).toBe(200);
     expect(mockGetVisibleCommunityIds).not.toHaveBeenCalled();
+  });
+
+  // HOA-127 Req 7.2 and 5.1: a block either way, or a suspended creator, gets
+  // the body a missing need gets. Proven against real Postgres in
+  // `detail-endpoints.integration.test.ts`.
+  it.each([
+    ["the viewer blocked the creator", { blockedByViewer: true }],
+    ["the creator blocked the viewer", { blockedByOther: true }],
+    [
+      "both blocked each other",
+      { blockedByViewer: true, blockedByOther: true },
+    ],
+    ["the creator is suspended", { otherStatus: "suspended" }],
+  ])("returns 404 like a missing need when %s", async (_label, state) => {
+    mockGetAuthenticatedUserResponse.mockResolvedValue(AUTH_OTHER);
+    mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state });
+    const { GET } = await import("../route");
+    const blocked = await GET(getReq("need-1"), params("need-1"));
+
+    mockGetNeedDetail.mockResolvedValue(null);
+    const missing = await GET(getReq("need-1"), params("need-1"));
+
+    expect(blocked.status).toBe(404);
+    expect(await blocked.json()).toEqual(await missing.json());
+    expect(mockGetPairState).toHaveBeenCalledWith("user-2", "user-1");
+  });
+
+  it.each([
+    ["the creator", AUTH_OWNER],
+    ["an admin", AUTH_ADMIN],
+  ])("lets %s through without a block lookup", async (_label, auth) => {
+    mockGetAuthenticatedUserResponse.mockResolvedValue(auth);
+    mockGetPairState.mockResolvedValue({ ...REACHABLE, blockedByOther: true });
+    const { GET } = await import("../route");
+    const res = await GET(getReq("need-1"), params("need-1"));
+    expect(res.status).toBe(200);
+    expect(mockGetPairState).not.toHaveBeenCalled();
   });
 });
 

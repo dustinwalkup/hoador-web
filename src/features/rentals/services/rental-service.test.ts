@@ -24,6 +24,15 @@ const mockTrackActivity = vi.fn();
 
 const mockGetBookedDatesForListing = vi.fn();
 vi.mock("@/dal", () => ({
+  // No block and an active owner: the content-safety point check in the quote
+  // (HOA-127) passes. Its own cases live in the request-safety route tests.
+  userBlockDAL: {
+    getPairState: async () => ({
+      otherStatus: "active",
+      blockedByViewer: false,
+      blockedByOther: false,
+    }),
+  },
   communityDAL: {
     isVisibleInCommunity: (...args: unknown[]) =>
       mockIsVisibleInCommunity(...args),

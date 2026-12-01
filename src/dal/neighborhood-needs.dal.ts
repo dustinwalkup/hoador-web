@@ -1,9 +1,22 @@
-import { and, count, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import { BaseDAL } from "./base";
 import { ConflictError, NotFoundError } from "./errors";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
+import { notBlockedWith, ownerNotSuspended } from "./safety-sql";
 import { type PaginatedResult, type PaginationOptions } from "./types";
-import { alias } from "drizzle-orm/pg-core";
+import type { DbTransaction } from "./transaction";
+import { UserBlockDAL } from "./user-block.dal";
+import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   neighborhoodNeedListings,
   neighborhoodNeeds,
@@ -32,6 +45,27 @@ const {
 
 // The creator's visibility row for the need's community, in the count.
 const creatorCv = alias(communityVisibility, "creator_cv");
+
+const creatorUser = alias(user, "creator_user");
+
+/**
+ * True when the need's creator is not suspended (HOA-127, Req 5.1). An
+ * `EXISTS` on the user's primary key rather than a join: the feed's count
+ * query and `countOpenVisibleNeeds` don't join `user`, and the feed's page
+ * and count queries share one `WHERE`.
+ *
+ * @param creatorId - the need's creator column, or raw `sql` for an alias
+ */
+function creatorNotSuspended(creatorId: AnyPgColumn | SQL): SQL {
+  // An aliased table interpolated into raw `sql` renders as the bare alias
+  // name, so the underlying table is spelled out with `AS`.
+  return sql`EXISTS (
+    SELECT 1
+    FROM ${user} AS ${creatorUser}
+    WHERE ${creatorUser.id} = ${creatorId}
+      AND ${ownerNotSuspended(creatorUser.status)}
+  )`;
+}
 
 export type NeedType = (typeof needTypeEnum.enumValues)[number];
 export type NeedCloseReason = (typeof needCloseReasonEnum.enumValues)[number];
@@ -250,6 +284,44 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
     }
   }
 
+  /**
+   * Admin removal after a content report (HOA-127, Req 4.3): closed with
+   * close reason `admin` AND soft-deleted, in one statement, so the need
+   * leaves the feed, the detail and the creator's lists together.
+   * `softDeleteNeed` sets only `deleted_at`.
+   *
+   * Runs on the caller's transaction. A need its creator already deleted, or
+   * one that is gone, is left alone and reported as `{ removed: false }`; a
+   * need the creator only closed is still removed.
+   */
+  async adminRemoveNeed(
+    id: string,
+    tx: DbTransaction,
+  ): Promise<{ removed: boolean }> {
+    try {
+      const now = new Date();
+      const [removed] = await tx
+        .update(neighborhoodNeeds)
+        .set({
+          status: "closed",
+          closeReason: "admin",
+          closedAt: now,
+          deletedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(neighborhoodNeeds.id, id),
+            isNull(neighborhoodNeeds.deletedAt),
+          ),
+        )
+        .returning({ id: neighborhoodNeeds.id });
+      return { removed: removed !== undefined };
+    } catch (error) {
+      this.handleError(error, "adminRemoveNeed");
+    }
+  }
+
   // ============================
   // Feed / detail
   // ============================
@@ -314,9 +386,13 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
         ? sql` AND n.created_by_user_id = ${filters.createdByUserId}`
         : sql``;
 
+      // Blocks and suspension (HOA-127) sit beside the visibility predicate,
+      // never inside it (D-CS-1), and filter in this same query (Req 7.10).
       const baseWhere = sql`
         n.community_id IN (${communityFilter})
         AND ${ownerVisibleToViewerHome(sql`n.created_by_user_id`, viewerId)}
+        AND ${notBlockedWith(sql`n.created_by_user_id`, viewerId)}
+        AND ${creatorNotSuspended(sql`n.created_by_user_id`)}
         AND n.deleted_at IS NULL${openOnlyClause}${typeClause}${categoryClause}${createdByClause}
       `;
 
@@ -466,10 +542,19 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
     }
   }
 
-  /** Need with linked listings, polymorphically resolved to title + href + isLive. */
+  /**
+   * Need with linked listings, polymorphically resolved to title + href + isLive.
+   *
+   * Linked listings whose owner is suspended, or has a block with `viewerId`
+   * in either direction, are left out (HOA-127, Req 5.1, 7.1): one block
+   * lookup for the whole list, plus the owner's status read with each listing.
+   * Every user-facing caller passes `viewerId`; without one, only suspension
+   * filters.
+   */
   async getNeedDetail(
     id: string,
     viewerLocation: LatLng | null = null,
+    viewerId?: string,
   ): Promise<NeedDetail | null> {
     try {
       const need = await this.getNeedById(id);
@@ -481,47 +566,70 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
         .where(eq(neighborhoodNeedListings.neighborhoodNeedId, id))
         .orderBy(desc(neighborhoodNeedListings.createdAt));
 
-      const linkedListings: LinkedListingSummary[] = await Promise.all(
-        linkRows.map(async (link) => {
-          if (link.listingType === "rental") {
-            const [listing] = await this.db
-              .select({
-                name: listings.name,
-                approvalStatus: listings.approvalStatus,
-              })
-              .from(listings)
-              .where(eq(listings.id, link.listingId))
-              .limit(1);
-            return {
-              id: link.id,
-              listingType: link.listingType as NeedType,
-              listingId: link.listingId,
-              title: listing?.name ?? null,
-              href: `/dashboard/listings/${link.listingId}`,
-              isLive: listing?.approvalStatus === "approved",
-              createdAt: link.createdAt,
-            };
-          } else {
-            const [listing] = await this.db
-              .select({
-                title: serviceListings.title,
-                status: serviceListings.status,
-              })
-              .from(serviceListings)
-              .where(eq(serviceListings.id, link.listingId))
-              .limit(1);
-            return {
-              id: link.id,
-              listingType: link.listingType as NeedType,
-              listingId: link.listingId,
-              title: listing?.title ?? null,
-              href: `/dashboard/services/listings/${link.listingId}`,
-              isLive: listing?.status === "active",
-              createdAt: link.createdAt,
-            };
-          }
-        }),
-      );
+      const [blockedWithViewer, resolved] = await Promise.all([
+        // No links, no lookup.
+        viewerId && linkRows.length > 0
+          ? new UserBlockDAL().getCounterpartyIds(viewerId)
+          : new Set<string>(),
+        Promise.all(
+          linkRows.map(async (link) => {
+            if (link.listingType === "rental") {
+              const [listing] = await this.db
+                .select({
+                  name: listings.name,
+                  approvalStatus: listings.approvalStatus,
+                  ownerId: listings.ownerId,
+                  ownerStatus: user.status,
+                })
+                .from(listings)
+                .innerJoin(user, eq(user.id, listings.ownerId))
+                .where(eq(listings.id, link.listingId))
+                .limit(1);
+              const summary: LinkedListingSummary = {
+                id: link.id,
+                listingType: link.listingType as NeedType,
+                listingId: link.listingId,
+                title: listing?.name ?? null,
+                href: `/dashboard/listings/${link.listingId}`,
+                isLive: listing?.approvalStatus === "approved",
+                createdAt: link.createdAt,
+              };
+              return { summary, owner: listing };
+            } else {
+              const [listing] = await this.db
+                .select({
+                  title: serviceListings.title,
+                  status: serviceListings.status,
+                  ownerId: serviceListings.providerId,
+                  ownerStatus: user.status,
+                })
+                .from(serviceListings)
+                .innerJoin(user, eq(user.id, serviceListings.providerId))
+                .where(eq(serviceListings.id, link.listingId))
+                .limit(1);
+              const summary: LinkedListingSummary = {
+                id: link.id,
+                listingType: link.listingType as NeedType,
+                listingId: link.listingId,
+                title: listing?.title ?? null,
+                href: `/dashboard/services/listings/${link.listingId}`,
+                isLive: listing?.status === "active",
+                createdAt: link.createdAt,
+              };
+              return { summary, owner: listing };
+            }
+          }),
+        ),
+      ]);
+
+      const linkedListings = resolved
+        .filter(
+          ({ owner }) =>
+            !owner ||
+            (owner.ownerStatus !== "suspended" &&
+              !blockedWithViewer.has(owner.ownerId)),
+        )
+        .map(({ summary }) => summary);
 
       const enrichment = await this.getNeedEnrichment(need, viewerLocation);
 
@@ -741,6 +849,9 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
               neighborhoodNeeds.createdByUserId,
               viewerId,
             ),
+            // The same block and suspension rules as `listFeed` (HOA-127).
+            notBlockedWith(neighborhoodNeeds.createdByUserId, viewerId),
+            creatorNotSuspended(neighborhoodNeeds.createdByUserId),
           ),
         );
       return Number(result?.total ?? 0);
@@ -793,6 +904,34 @@ export class NeighborhoodNeedsDAL extends BaseDAL {
       return row ?? null;
     } catch (error) {
       this.handleError(error, "getLinkByListing");
+    }
+  }
+
+  /**
+   * The owner of a rental listing, or the provider of a service listing; null
+   * when it is gone. For the block check before telling a need's creator about
+   * a listing made for it (HOA-127, Req 7.7).
+   */
+  async getListingOwnerId(
+    listingType: NeedType,
+    listingId: string,
+  ): Promise<string | null> {
+    try {
+      const [row] =
+        listingType === "rental"
+          ? await this.db
+              .select({ ownerId: listings.ownerId })
+              .from(listings)
+              .where(eq(listings.id, listingId))
+              .limit(1)
+          : await this.db
+              .select({ ownerId: serviceListings.providerId })
+              .from(serviceListings)
+              .where(eq(serviceListings.id, listingId))
+              .limit(1);
+      return row?.ownerId ?? null;
+    } catch (error) {
+      this.handleError(error, "getListingOwnerId");
     }
   }
 

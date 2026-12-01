@@ -85,6 +85,8 @@ export const notificationTypeEnum = pgEnum("notification_type", [
   // Neighborhood needs
   "neighborhood_need_created",
   "neighborhood_need_listing_created",
+  // Content safety: an admin removed a need, review or profile (HOA-127)
+  "content_removed",
 ]);
 
 /** User activity types for admin activity log and inactivity filtering. */

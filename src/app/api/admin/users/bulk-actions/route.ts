@@ -6,7 +6,8 @@ import {
   getAuthenticatedUserResponse,
   handleApiError,
 } from "@/lib/api/route-helpers";
-import { userDAL, auditLogDAL } from "@/dal";
+import { userDAL } from "@/dal";
+import { AdminUserService } from "@/features/admin/services/admin-user-service";
 import { isSuperAdmin } from "@/features/auth/utils/guards";
 import { userStatusEnum } from "@/db/schemas/_enums";
 import { sendNotification } from "@/features/notifications/utils/send-notification";
@@ -97,44 +98,20 @@ async function postHandler(request: NextRequest) {
           results.push({ userId, success: false, error: "User not found" });
           continue;
         }
-        if (
-          !callerIsSuperAdmin &&
-          (target.userType === "admin" || target.userType === "superadmin")
-        ) {
-          results.push({
-            userId,
-            success: false,
-            error: "Only superadmin can modify an admin or superadmin account",
-          });
-          continue;
-        }
-        const previousStatus = target.status;
+        // Superadmin rule, update, session/push side effects and audit row.
         const result = await tryCatch(
-          userDAL.adminUpdateUser(userId, { status }),
+          AdminUserService.setStatus(
+            { id: adminUserId, isSuperAdmin: callerIsSuperAdmin },
+            userId,
+            status,
+            { existing: target },
+          ),
         );
-        const success = result.error == null;
         results.push({
           userId,
-          success,
+          success: result.error == null,
           error: result.error?.message,
         });
-        if (
-          success &&
-          previousStatus !== undefined &&
-          previousStatus !== status
-        ) {
-          await auditLogDAL.create({
-            entityType: "user",
-            entityId: userId,
-            action: "admin.account_status_change",
-            userId: adminUserId,
-            metadata: {
-              targetUserId: userId,
-              previousStatus,
-              newStatus: status,
-            },
-          });
-        }
       }
       const succeeded = results.filter((r) => r.success).length;
       return NextResponse.json({

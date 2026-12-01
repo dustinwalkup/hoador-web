@@ -1,5 +1,6 @@
 import { listingDAL, rentalDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { NotFoundError } from "@/dal/errors";
 import {
   findConflict,
@@ -87,7 +88,8 @@ export interface RentalQuote {
 /**
  * Price and validate a prospective rental.
  *
- * @throws NotFoundError when the listing does not exist. Everything else the
+ * @throws NotFoundError when the listing does not exist, or its owner is
+ *   blocked with the renter (either way) or suspended. Everything else the
  *   caller can act on comes back as a blocker.
  */
 export async function quoteRentalRequest(
@@ -154,6 +156,17 @@ export async function quoteRentalRequest(
       message: "This listing isn't visible to you right now.",
     });
   }
+  // Content safety (HOA-127): no new request to someone the renter has a
+  // block with, either way, or to a suspended owner. Thrown, not a blocker:
+  // the listing must look exactly like a missing one, so the block is not
+  // disclosed (Req 5.2, 7.2, 7.5). Here and not in `canViewOwnerItem`, which
+  // approve re-runs: a block must not strand a pending request (D-CS-1).
+  await SafetyService.assertOwnerReachable(
+    userId,
+    listing.owner.id,
+    "Listing",
+    input.listingId,
+  );
 
   if (totalDays < 1) {
     blockers.push({

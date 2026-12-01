@@ -7,6 +7,7 @@ import {
 } from "@/lib/api/route-helpers";
 import { neighborhoodNeedsDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import {
   updateNeed,
   deleteNeed,
@@ -37,7 +38,12 @@ async function getHandler(_request: NextRequest, { params }: RouteContext) {
     const viewerLocation =
       await neighborhoodNeedsDAL.getUserPrimaryLocation(userId);
 
-    const detail = await neighborhoodNeedsDAL.getNeedDetail(id, viewerLocation);
+    // Linked listings leave out owners blocked with this viewer (HOA-127).
+    const detail = await neighborhoodNeedsDAL.getNeedDetail(
+      id,
+      viewerLocation,
+      userId,
+    );
     if (!detail) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
@@ -54,6 +60,15 @@ async function getHandler(_request: NextRequest, { params }: RouteContext) {
         detail.communityId,
       );
       if (!visible) {
+        return NextResponse.json({ error: "Not found" }, { status: 404 });
+      }
+
+      // A block either way, or a suspended creator: the same 404 as a missing
+      // need (HOA-127, Req 5.1, 7.2). A sibling of the visibility check, never
+      // folded into it (D-CS-1). Admins bypass both, as before.
+      if (
+        !(await SafetyService.isOwnerReachable(userId, detail.createdByUserId))
+      ) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
       }
     }

@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { legalDocumentDAL, serviceListingDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { LEGAL_DOCUMENT_IDS } from "@/constants/legal-documents";
 import { listStripeCardPaymentMethodsForUser } from "@/services/stripe/payment-method";
 import { ServiceBookingFlow } from "@/features/services/components/service-booking-flow";
@@ -59,6 +60,12 @@ export default async function BookServicePage({ params }: PageProps) {
     listing.communityId,
   );
   if (!visible) {
+    notFound();
+  }
+  // A block either way, or a suspended provider: not found, like a missing
+  // listing (HOA-127, Req 5.1, 7.2, 7.5). Never folded into the visibility
+  // check (D-CS-1).
+  if (!(await SafetyService.isOwnerReachable(userId, listing.providerId))) {
     notFound();
   }
 

@@ -20,6 +20,7 @@ import {
   MessageSquare,
   Home,
   Building2,
+  Flag,
 } from "lucide-react";
 
 import {
@@ -63,6 +64,11 @@ const adminNavItemsBeforePayments = [
     title: "Dispute Review",
     url: "/admin/dashboard/disputes/review",
     icon: Scale,
+  },
+  {
+    title: "Reports",
+    url: "/admin/dashboard/reports",
+    icon: Flag,
   },
 ];
 
@@ -139,6 +145,7 @@ export function AdminSidebar({ user, ...props }: AdminSidebarProps) {
   const pendingCount = badges?.pendingListingReviews ?? 0;
   const pendingServiceCount = badges?.pendingServiceReviews ?? 0;
   const pendingDisputesCount = badges?.pendingDisputes ?? 0;
+  const openReportsCount = badges?.openReports ?? 0;
 
   const rentalsReviewUrl = "/admin/dashboard/listings/review";
   const servicesReviewUrl = "/admin/dashboard/services/listings/review";
@@ -192,6 +199,9 @@ export function AdminSidebar({ user, ...props }: AdminSidebarProps) {
                   item.url === "/admin/dashboard/disputes/review";
                 const hasPendingDisputes =
                   isDisputeReview && pendingDisputesCount > 0;
+                const hasOpenReports =
+                  item.url === "/admin/dashboard/reports" &&
+                  openReportsCount > 0;
 
                 return (
                   <SidebarMenuItem key={item.title}>
@@ -211,6 +221,15 @@ export function AdminSidebar({ user, ...props }: AdminSidebarProps) {
                             {pendingDisputesCount > 99
                               ? "99+"
                               : pendingDisputesCount}
+                          </Badge>
+                        )}
+                        {hasOpenReports && (
+                          <Badge
+                            variant="destructive"
+                            data-testid="reports-badge"
+                            className="ml-auto h-5 min-w-5 px-1.5 text-xs"
+                          >
+                            {openReportsCount > 99 ? "99+" : openReportsCount}
                           </Badge>
                         )}
                       </SidebarMenuButton>

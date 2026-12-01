@@ -11,6 +11,7 @@ import {
   lte,
   avg,
   isNotNull,
+  isNull,
 } from "drizzle-orm";
 
 import { geocodeAddress } from "@/services/geocoding";
@@ -38,6 +39,7 @@ import {
   ValidationError,
 } from "./errors";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
+import type { DbTransaction } from "./transaction";
 
 const {
   user,
@@ -174,9 +176,13 @@ export class UserDAL extends BaseDAL {
     }
   }
 
-  async getUserById(id: string): Promise<UserProfile> {
+  /**
+   * Pass `tx` to read inside a caller's transaction (it then sees that
+   * transaction's own uncommitted writes).
+   */
+  async getUserById(id: string, tx?: DbTransaction): Promise<UserProfile> {
     try {
-      const userData = await this.db.query.user.findFirst({
+      const userData = await (tx ?? this.db).query.user.findFirst({
         where: eq(user.id, id),
         with: {
           preferences: true,
@@ -605,23 +611,29 @@ export class UserDAL extends BaseDAL {
 
   /**
    * Admin-only update: status and/or userType. Caller must enforce admin auth.
+   *
+   * Pass `tx` to run inside a caller's transaction (report resolution,
+   * HOA-127). Every effect here is a database write, so a rollback leaves the
+   * status, the sessions and the push subscriptions exactly as they were.
    */
   async adminUpdateUser(
     userId: string,
     updates: AdminUpdateUserDTO,
+    tx?: DbTransaction,
   ): Promise<UserProfile> {
+    const executor = tx ?? this.db;
     try {
       if (updates.status !== undefined) {
-        await this.updateUserStatus(userId, updates.status);
+        await this.updateUserStatus(userId, updates.status, tx);
         // A suspension that leaves the sessions alive suspends nothing: they
         // refresh on use and would keep working for as long as they are used
         // (SEC-01). Covers the single-user PATCH and bulk actions alike.
         if (updates.status === "suspended" || updates.status === "inactive") {
-          await this.db.delete(session).where(eq(session.userId, userId));
+          await executor.delete(session).where(eq(session.userId, userId));
           // Each device learns it is signed out from a 401, with no cookie
           // left to unsubscribe itself, so its pushes would keep arriving
           // (UAT E2E-015). It registers again on its next sign-in.
-          await this.db
+          await executor
             .update(pushSubscriptions)
             .set({ isActive: false, updatedAt: new Date() })
             .where(
@@ -633,12 +645,13 @@ export class UserDAL extends BaseDAL {
         }
       }
       if (updates.userType !== undefined) {
-        await this.db
+        await executor
           .update(user)
           .set({ userType: updates.userType, updatedAt: new Date() })
           .where(eq(user.id, userId));
       }
-      return this.getUserById(userId);
+      // On the transaction, so the result shows its own uncommitted writes.
+      return this.getUserById(userId, tx);
     } catch (error) {
       this.handleError(error, "adminUpdateUser");
     }
@@ -1104,9 +1117,10 @@ export class UserDAL extends BaseDAL {
       | "active"
       | "inactive"
       | "suspended",
+    tx?: DbTransaction,
   ): Promise<void> {
     try {
-      await this.db
+      await (tx ?? this.db)
         .update(user)
         .set({ status, updatedAt: new Date() })
         .where(eq(user.id, userId));
@@ -1398,11 +1412,17 @@ export class UserDAL extends BaseDAL {
 
   /**
    * Recalculate and persist review aggregate rating and count for a user.
-   * Computes from blind_reviews WHERE released, then updates the user row.
+   * Computes from blind_reviews WHERE released and not hidden by an admin
+   * (HOA-127), then updates the user row. Pass `tx` to recompute inside the
+   * transaction that hid a review, so the cache never shows it after commit.
    */
-  async updateReviewAggregate(userId: string): Promise<void> {
+  async updateReviewAggregate(
+    userId: string,
+    tx?: DbTransaction,
+  ): Promise<void> {
+    const executor = tx ?? this.db;
     try {
-      const [result] = await this.db
+      const [result] = await executor
         .select({
           averageRating: avg(blindReviews.rating),
           totalReviews: count(),
@@ -1412,10 +1432,11 @@ export class UserDAL extends BaseDAL {
           and(
             eq(blindReviews.revieweeId, userId),
             isNotNull(blindReviews.releasedAt),
+            isNull(blindReviews.hiddenAt),
           ),
         );
 
-      await this.db
+      await executor
         .update(user)
         .set({
           reviewAggregateRating:
@@ -1427,6 +1448,67 @@ export class UserDAL extends BaseDAL {
         .where(eq(user.id, userId));
     } catch (error) {
       this.handleError(error, "updateReviewAggregate");
+    }
+  }
+
+  /**
+   * Admin removal of a profile's content after a content report (HOA-127,
+   * Req 4.5): nulls `bio`, `profileImageUrl` and `image` (the Google photo).
+   * Returns the photo URLs it cleared, so the caller can delete our own blob
+   * after the commit (a Google URL is only cleared).
+   *
+   * Runs on the caller's transaction. `cleared` is false when there was
+   * nothing to clear, or no such user.
+   */
+  async adminClearProfile(
+    userId: string,
+    tx: DbTransaction,
+  ): Promise<{
+    cleared: boolean;
+    previousProfileImageUrl: string | null;
+    previousImage: string | null;
+  }> {
+    try {
+      const [current] = await tx
+        .select({
+          bio: user.bio,
+          profileImageUrl: user.profileImageUrl,
+          image: user.image,
+        })
+        .from(user)
+        .where(eq(user.id, userId))
+        .for("update");
+      if (!current) {
+        return {
+          cleared: false,
+          previousProfileImageUrl: null,
+          previousImage: null,
+        };
+      }
+
+      const cleared =
+        current.bio !== null ||
+        current.profileImageUrl !== null ||
+        current.image !== null;
+      if (cleared) {
+        await tx
+          .update(user)
+          .set({
+            bio: null,
+            profileImageUrl: null,
+            image: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(user.id, userId));
+      }
+
+      return {
+        cleared,
+        previousProfileImageUrl: current.profileImageUrl,
+        previousImage: current.image,
+      };
+    } catch (error) {
+      this.handleError(error, "adminClearProfile");
     }
   }
 

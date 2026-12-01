@@ -5,6 +5,7 @@ import { ListingDetailView } from "@/features/listings/components/listing-detail
 import { TrackViewContent } from "@/components/analytics/track-view-content";
 import { listingDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 
 export const metadata = {
   title: "Listing Details",
@@ -43,6 +44,14 @@ export default async function ToolDetailPage({ params }: ToolDetailPageProps) {
       listing.communityId,
     );
     if (!visible) {
+      notFound();
+    }
+    // A block either way, or a suspended owner: not found, like a missing
+    // listing (HOA-127, Req 5.1, 7.2). Never folded into the visibility check
+    // (D-CS-1).
+    if (
+      !(await SafetyService.isOwnerReachable(currentUser.id, listing.owner.id))
+    ) {
       notFound();
     }
   }

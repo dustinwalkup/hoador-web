@@ -5,6 +5,7 @@ import { AdminActivityOverviewWidget } from "@/features/admin/components/admin-a
 import { AdminMetricsCards } from "@/features/admin/components/admin-metrics-cards";
 import { AdminRecentActivityWidget } from "@/features/admin/components/admin-recent-activity-widget";
 import { DisputeStatsWidget } from "@/features/admin/components/dispute-stats-widget";
+import { ReportsSummaryWidget } from "@/features/admin/components/reports-summary-widget";
 
 export const metadata = {
   title: "Admin - Dashboard",
@@ -24,6 +25,8 @@ export default function AdminDashboardPage() {
       <AdminActivityOverviewWidget />
 
       <DisputeStatsWidget />
+
+      <ReportsSummaryWidget />
 
       <AdminRecentActivityWidget />
     </div>

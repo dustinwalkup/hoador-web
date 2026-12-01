@@ -31,6 +31,7 @@ import { MAX_PUSH_SUBSCRIPTIONS_PER_USER } from "@/constants/rate-limits";
 import { CATEGORY_DEFAULTS } from "@/features/notifications/lib/category-defaults";
 import { BaseDAL } from "./base";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
+import { notBlockedWith } from "./safety-sql";
 import type { PaginatedResult } from "./types";
 
 /** Category preference row for a user. */
@@ -119,6 +120,9 @@ export class NotificationDAL extends BaseDAL {
    * whose home community the poster hid is skipped (member-based rule,
    * SETTINGS-004). A member who hid the poster's home is already skipped,
    * because the community here is the poster's home.
+   *
+   * Anyone with a block with the poster, in either direction, is skipped too
+   * (HOA-127, Req 7.7).
    */
   async bulkCreateForVisibleCommunity(params: {
     communityId: string;
@@ -143,6 +147,7 @@ export class NotificationDAL extends BaseDAL {
           AND cv.is_visible = true
           AND cv.user_id <> ${params.excludeUserId}
           AND ${ownerVisibleToViewerHome(params.posterId, sql`cv.user_id`)}
+          AND ${notBlockedWith(sql`cv.user_id`, params.posterId)}
       `);
       return result.rowCount ?? 0;
     } catch (error) {
@@ -904,7 +909,8 @@ export class PushSubscriptionDAL extends BaseDAL {
    * user-approved), so only an explicit `push = false` row opts a member out.
    *
    * `posterId` skips members whose home community the poster hid, as
-   * `bulkCreateForVisibleCommunity` does (SETTINGS-004).
+   * `bulkCreateForVisibleCommunity` does (SETTINGS-004), and members with a
+   * block with the poster in either direction (HOA-127, Req 7.7).
    */
   async getPushTargetsInCommunity(params: {
     communityId: string;
@@ -950,6 +956,7 @@ export class PushSubscriptionDAL extends BaseDAL {
               params.posterId,
               communityVisibility.userId,
             ),
+            notBlockedWith(communityVisibility.userId, params.posterId),
             categoryPushOn,
             sql`COALESCE(${userPreferences.pushNotifications}, true)`,
           ),

@@ -11,6 +11,7 @@ import {
 } from "@/lib/api/route-helpers";
 import { serviceListingDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { patchServiceListingSchema } from "@/features/services/lib/service-api-schemas";
 import { ServiceListingService } from "@/features/services/services/service-listing-service";
 import { toServiceListingDetailResponse } from "@/features/services/lib/service-listing-response";
@@ -68,6 +69,15 @@ async function getHandler(
         { status: 403 },
       );
     }
+
+    // A block either way, or a suspended provider: the same 404 as a missing
+    // listing (HOA-127, Req 5.1, 7.2). A sibling of the visibility check,
+    // never folded into it (D-CS-1).
+    await SafetyService.assertOwnerReachable(
+      userId,
+      listing.providerId,
+      "Listing",
+    );
 
     // `isProvider` is decided here rather than left to the client comparing
     // `providerId` against its own session — the `isOwner` precedent from

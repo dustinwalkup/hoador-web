@@ -229,6 +229,26 @@ const E2E_USERS: readonly E2ESeedUser[] = [
       verificationStatus: "pending",
     },
   },
+  {
+    // Content-safety e2e (HOA-127): V reports and blocks, O owns the listing.
+    // Same verified community with full network visibility.
+    email: "safety_viewer@e2e.test",
+    name: "Safety Viewer",
+    status: "active",
+    userType: "standard",
+    emailVerified: true,
+    withCommunity: false,
+    kcMembership: { community: "Foxcroft", verificationStatus: "verified" },
+  },
+  {
+    email: "safety_owner@e2e.test",
+    name: "Safety Owner",
+    status: "active",
+    userType: "standard",
+    emailVerified: true,
+    withCommunity: false,
+    kcMembership: { community: "Foxcroft", verificationStatus: "verified" },
+  },
 ];
 
 const LEGAL_VERSION = "1.0";

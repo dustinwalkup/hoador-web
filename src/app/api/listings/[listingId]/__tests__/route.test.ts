@@ -22,8 +22,10 @@ const mockGetListingById = vi.fn();
 const mockIsVisibleInCommunity = vi.fn();
 const mockAreMutuallyVisible = vi.fn();
 const mockGetBookedDatesForListing = vi.fn();
+const mockGetPairState = vi.fn();
 vi.mock("@/dal", () => ({
   listingDAL: { getListingById: (...a: any[]) => mockGetListingById(...a) },
+  userBlockDAL: { getPairState: (...a: any[]) => mockGetPairState(...a) },
   communityDAL: {
     isVisibleInCommunity: (...a: any[]) => mockIsVisibleInCommunity(...a),
     areMutuallyVisible: (...a: any[]) => mockAreMutuallyVisible(...a),
@@ -55,6 +57,17 @@ const listing = (over: Record<string, unknown> = {}) => ({
   owner: { id: "owner-1", firstName: "Pat", lastName: "Owner" },
   images: [{ id: "i1", imageUrl: "https://cdn/1.jpg", orderIndex: 0 }],
   ...over,
+});
+
+/** `userBlockDAL.getPairState` for the owner: no block, not suspended. */
+const REACHABLE = {
+  otherStatus: "active",
+  blockedByViewer: false,
+  blockedByOther: false,
+};
+
+beforeEach(() => {
+  mockGetPairState.mockResolvedValue(REACHABLE);
 });
 
 describe("GET /api/listings/[listingId]", () => {
@@ -215,6 +228,45 @@ describe("GET /api/listings/[listingId]", () => {
     const res = await GET(req(), params());
 
     expect(res.status).toBe(404);
+  });
+
+  // HOA-127 Req 7.2 and 5.1: a block either way, or a suspended owner, gets
+  // the body a missing listing gets. Proven against real Postgres in
+  // `detail-endpoints.integration.test.ts`.
+  it.each([
+    ["the viewer blocked the owner", { blockedByViewer: true }],
+    ["the owner blocked the viewer", { blockedByOther: true }],
+    [
+      "both blocked each other",
+      { blockedByViewer: true, blockedByOther: true },
+    ],
+    ["the owner is suspended", { otherStatus: "suspended" }],
+  ])("404s like a missing listing when %s", async (_label, state) => {
+    mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state });
+    const { GET } = await import("../route");
+    const blocked = await GET(req(), params());
+
+    mockGetListingById.mockResolvedValue(null);
+    const missing = await GET(req(), params());
+
+    expect(blocked.status).toBe(404);
+    expect(await blocked.json()).toEqual(await missing.json());
+    expect(mockGetPairState).toHaveBeenCalledWith("viewer-1", "owner-1");
+  });
+
+  it("lets the owner see their own listing without a block lookup", async () => {
+    mockGetCurrentUser.mockResolvedValue({ id: "owner-1", userType: "user" });
+    mockGetPairState.mockResolvedValue({
+      ...REACHABLE,
+      blockedByViewer: true,
+      blockedByOther: true,
+    });
+
+    const { GET } = await import("../route");
+    const res = await GET(req(), params());
+
+    expect(res.status).toBe(200);
+    expect(mockGetPairState).not.toHaveBeenCalled();
   });
 });
 

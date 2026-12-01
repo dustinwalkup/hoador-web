@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { auditLogs } from "@/db/schemas/audit-logs.schema";
 import type { AuditLogRow } from "@/db/schemas/audit-logs.schema";
 import { BaseDAL } from "./base";
+import type { DbTransaction } from "./transaction";
 
 /**
  * Input for creating an audit log entry. All fields except entityType, entityId,
@@ -28,11 +29,16 @@ export class AuditLogDAL extends BaseDAL {
    * webhook flows to record business-critical events.
    *
    * @param entry - entityType, entityId, action required; userId, metadata, ipAddress, userAgent optional
+   * @param tx - write inside a caller's transaction, so the row commits (or
+   *   rolls back) with the change it records (report resolution, HOA-127)
    * @returns The inserted row
    */
-  async create(entry: CreateAuditLogInput): Promise<AuditLogRow> {
+  async create(
+    entry: CreateAuditLogInput,
+    tx?: DbTransaction,
+  ): Promise<AuditLogRow> {
     try {
-      const [inserted] = await this.db
+      const [inserted] = await (tx ?? this.db)
         .insert(auditLogs)
         .values({
           entityType: entry.entityType,

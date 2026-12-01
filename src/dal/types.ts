@@ -424,6 +424,18 @@ export interface ConversationDetails {
    * client-side literals still satisfy the type; the API always sends it.
    */
   hasMore?: boolean;
+  /**
+   * HOA-127, Req 7.4. False when a block exists either way or the other
+   * person is suspended: the app shows a notice in place of the composer.
+   * Optional for the same reason as `hasMore`; the API always sends it.
+   */
+  canReply?: boolean;
+  /**
+   * True only when the viewer blocked the other person, so the app can offer
+   * Unblock. Never reveals a block on the viewer (Req 7.4). Optional for the
+   * same reason as `hasMore`; the API always sends it.
+   */
+  blockedByViewer?: boolean;
 }
 
 // Review-related types for listing approval workflow

@@ -8,6 +8,7 @@ import {
 } from "@/lib/api/route-helpers";
 import { listingDAL, rentalDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { NotFoundError } from "@/dal/errors";
 import {
   createListingSchemaServer,
@@ -108,6 +109,16 @@ async function getHandler(
       if (!visible) {
         return handleApiError(new NotFoundError("listing", listingId));
       }
+
+      // A block either way, or a suspended owner: the same 404 as a missing
+      // listing (HOA-127, Req 5.1, 7.2). A sibling of the visibility check,
+      // never folded into it (D-CS-1).
+      await SafetyService.assertOwnerReachable(
+        userId,
+        listing.owner.id,
+        "listing",
+        listingId,
+      );
 
       const { approvalStatus, rejectionReason, isActive, ...visibleToRenter } =
         listing;

@@ -15,8 +15,11 @@ import { reviewEvents } from "@/db/schemas/review-events.schema";
 import { BaseDAL } from "./base";
 import { NotFoundError } from "./errors";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
+import { notBlockedWith, ownerNotSuspended } from "./safety-sql";
 import type { PaginatedResult, PaginationOptions } from "./types";
 import type { ReviewEvent } from "./review-events.dal";
+import type { DbTransaction } from "./transaction";
+import { appendReviewScalar } from "@/lib/utils/append-review-scalar";
 
 /** Fields required to insert a new service listing (server-generated columns omitted). */
 export type CreateListingData = Omit<
@@ -162,6 +165,70 @@ export class ServiceListingDAL extends BaseDAL {
   }
 
   /**
+   * Admin removal after a content report (HOA-127, Req 4.2): an `active`,
+   * `inactive` or `pending_approval` listing becomes `denied`, with the same
+   * reason append and `review_events` row as a review-queue denial.
+   * `ServiceListingService.rejectListing` can't be reused: it refuses anything
+   * but a pending listing (design F3).
+   *
+   * Runs on the caller's transaction. A listing already denied, or gone, is
+   * left alone and reported as `{ removed: false }`. A provider edit
+   * afterwards resubmits it for review (`ServiceListingService.editListing`),
+   * as after any denial.
+   */
+  async adminRemove(
+    listingId: string,
+    adminUserId: string,
+    reason: string,
+    tx: DbTransaction,
+  ): Promise<{ removed: boolean }> {
+    try {
+      // The status guard lives here: the row lock holds it until commit, so
+      // the update below can go by id alone.
+      const [listing] = await tx
+        .select({ rejectionReason: serviceListings.rejectionReason })
+        .from(serviceListings)
+        .where(
+          and(
+            eq(serviceListings.id, listingId),
+            inArray(serviceListings.status, [
+              "active",
+              "inactive",
+              "pending_approval",
+            ]),
+          ),
+        )
+        .for("update");
+      if (!listing) return { removed: false };
+
+      await tx
+        .update(serviceListings)
+        .set({
+          status: "denied",
+          rejectionReason: appendReviewScalar(
+            listing.rejectionReason,
+            reason,
+            "Rejection reason",
+          ),
+          updatedAt: new Date(),
+        })
+        .where(eq(serviceListings.id, listingId));
+
+      await tx.insert(reviewEvents).values({
+        entityKind: "service_listing",
+        entityId: listingId,
+        eventType: "rejected",
+        actorUserId: adminUserId,
+        note: reason.trim(),
+      });
+
+      return { removed: true };
+    } catch (error) {
+      this.handleError(error, "ServiceListingDAL.adminRemove");
+    }
+  }
+
+  /**
    * Loads one listing with category and provider user fields.
    *
    * @param listingId - Listing id
@@ -302,6 +369,11 @@ export class ServiceListingDAL extends BaseDAL {
         inArray(serviceListings.communityId, visibleCommunityIds),
         eq(communityVisibility.isVisible, true),
         ownerVisibleToViewerHome(serviceListings.providerId, viewerId),
+        // Content safety (HOA-127): no services from someone the viewer has a
+        // block with, either way (Req 7.1), or from a suspended provider
+        // (Req 5.1). `user` is the provider, joined below.
+        notBlockedWith(serviceListings.providerId, viewerId),
+        ownerNotSuspended(user.status),
       ];
 
       if (filters?.categoryId) {

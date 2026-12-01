@@ -1,5 +1,6 @@
 import { serviceListingDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { NotFoundError } from "@/dal/errors";
 import { calculateServiceFee } from "@/constants/payments";
 import { marketDayKey } from "@/lib/wall-clock-zone";
@@ -83,6 +84,8 @@ export interface ServiceBookingQuote {
  * @throws NotFoundError when the listing does not exist **or is not active** —
  *   both, because that is exactly what `createBooking` has always thrown, and
  *   an inactive listing is not bookable in a way a client can explain away.
+ *   Also when the provider is blocked with the requester (either way) or
+ *   suspended, so the block is not disclosed (HOA-127).
  */
 export async function quoteServiceBooking(
   input: ServiceBookingQuoteInput,
@@ -119,6 +122,17 @@ export async function quoteServiceBooking(
       message: "This service isn't visible to you right now.",
     });
   }
+  // Content safety (HOA-127): no new booking with someone the requester has a
+  // block with, either way, or with a suspended provider. Thrown, not a
+  // blocker: the listing must look exactly like a missing one, so the block is
+  // not disclosed (Req 5.2, 7.2, 7.5). Here and not in `canViewOwnerItem`,
+  // which accept re-runs: a block must not strand a pending booking (D-CS-1).
+  await SafetyService.assertOwnerReachable(
+    requesterId,
+    listing.providerId,
+    "Service listing",
+    input.listingId,
+  );
 
   const hourly = listing.pricingType === "hourly";
   const hours = hourly ? (input.hours ?? null) : null;

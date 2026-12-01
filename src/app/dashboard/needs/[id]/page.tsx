@@ -3,6 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import { getAuthenticatedUser } from "@/features/auth/utils/session";
 import { neighborhoodNeedsDAL } from "@/dal";
 import { canViewOwnerItem } from "@/features/community/utils/item-visibility";
+import { SafetyService } from "@/features/safety/services/safety-service";
 import { NeedDetail } from "@/features/neighborhood-needs/components/need-detail";
 
 interface NeedDetailPageProps {
@@ -17,7 +18,12 @@ export default async function NeedDetailPage({ params }: NeedDetailPageProps) {
   const viewerLocation = await neighborhoodNeedsDAL.getUserPrimaryLocation(
     auth.userId,
   );
-  const need = await neighborhoodNeedsDAL.getNeedDetail(id, viewerLocation);
+  // Linked listings leave out owners blocked with this viewer (HOA-127).
+  const need = await neighborhoodNeedsDAL.getNeedDetail(
+    id,
+    viewerLocation,
+    auth.userId,
+  );
 
   if (!need || need.deletedAt) {
     notFound();
@@ -38,6 +44,14 @@ export default async function NeedDetailPage({ params }: NeedDetailPageProps) {
       need.communityId,
     );
     if (!visible) {
+      notFound();
+    }
+    // A block either way, or a suspended creator: not found, like a missing
+    // need (HOA-127, Req 5.1, 7.2). Never folded into the visibility check
+    // (D-CS-1). Admins bypass both, as before.
+    if (
+      !(await SafetyService.isOwnerReachable(auth.userId, need.createdByUserId))
+    ) {
       notFound();
     }
   }

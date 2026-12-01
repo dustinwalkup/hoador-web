@@ -23,6 +23,7 @@ import * as reviewEvents from "./review-events.schema";
 import * as blindReviews from "./blind-reviews.schema";
 import * as neighborhoodNeeds from "./neighborhood-needs.schema";
 import * as rateLimit from "./rate-limit.schema";
+import * as safety from "./safety.schema";
 
 export const schema = {
   ...user,
@@ -47,4 +48,5 @@ export const schema = {
   ...blindReviews,
   ...neighborhoodNeeds,
   ...rateLimit,
+  ...safety,
 };

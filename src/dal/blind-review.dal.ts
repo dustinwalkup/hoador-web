@@ -18,6 +18,7 @@ import { user } from "@/db/schemas/user.schema";
 import { BaseDAL } from "./base";
 import { ConflictError } from "./errors";
 import type { PaginatedResult } from "./types";
+import type { DbTransaction } from "./transaction";
 
 /** Shape returned when review includes reviewer display info. */
 export interface BlindReviewWithReviewer {
@@ -102,7 +103,8 @@ export class BlindReviewDAL extends BaseDAL {
 
   /**
    * Released reviews with reviewer display info (name, avatar).
-   * WHERE releasedAt IS NOT NULL AND releasedAt <= now()
+   * WHERE releasedAt IS NOT NULL AND releasedAt <= now() AND not hidden by an
+   * admin (HOA-127).
    */
   async findReleasedByBooking(params: {
     rentalId?: string;
@@ -128,6 +130,7 @@ export class BlindReviewDAL extends BaseDAL {
             bookingCondition,
             isNotNull(blindReviews.releasedAt),
             lte(blindReviews.releasedAt, sql`now()`),
+            isNull(blindReviews.hiddenAt),
           ),
         );
 
@@ -194,8 +197,26 @@ export class BlindReviewDAL extends BaseDAL {
   }
 
   /**
+   * One review by id, whatever its release or hidden state; the caller decides
+   * what it may see. Used to resolve a reported review (HOA-127 task 4.2).
+   */
+  async findById(id: string): Promise<BlindReview | null> {
+    try {
+      const [review] = await this.db
+        .select()
+        .from(blindReviews)
+        .where(eq(blindReviews.id, id))
+        .limit(1);
+
+      return review ?? null;
+    } catch (error) {
+      this.handleError(error, "BlindReviewDAL.findById");
+    }
+  }
+
+  /**
    * Paginated released reviews for a user — for profile display.
-   * Only released reviews, newest first.
+   * Only released reviews that an admin has not hidden (HOA-127), newest first.
    * Optional context filter: "rental" or "service" to scope by booking type.
    */
   async findReleasedByReviewee(
@@ -221,6 +242,7 @@ export class BlindReviewDAL extends BaseDAL {
         eq(blindReviews.revieweeId, revieweeId),
         isNotNull(blindReviews.releasedAt),
         lte(blindReviews.releasedAt, sql`now()`),
+        isNull(blindReviews.hiddenAt),
         contextCondition,
       );
 
@@ -288,7 +310,8 @@ export class BlindReviewDAL extends BaseDAL {
   }
 
   /**
-   * AVG(rating) and COUNT(*) WHERE revieweeId AND releasedAt IS NOT NULL.
+   * AVG(rating) and COUNT(*) WHERE revieweeId AND releasedAt IS NOT NULL AND
+   * not hidden by an admin (HOA-127).
    * Optional context filter: "rental" or "service" to scope by booking type.
    */
   async getAggregate(
@@ -313,6 +336,7 @@ export class BlindReviewDAL extends BaseDAL {
           and(
             eq(blindReviews.revieweeId, revieweeId),
             isNotNull(blindReviews.releasedAt),
+            isNull(blindReviews.hiddenAt),
             contextCondition,
           ),
         );
@@ -392,6 +416,41 @@ export class BlindReviewDAL extends BaseDAL {
         );
     } catch (error) {
       this.handleError(error, "BlindReviewDAL.releaseExpired");
+    }
+  }
+
+  /**
+   * Admin removal of a review after a content report (HOA-127, Req 4.4). The
+   * row is kept; `hidden_at` takes it out of every released-review read and
+   * both aggregates. The caller recomputes the reviewee's cached aggregate
+   * (`userDAL.updateReviewAggregate(revieweeId, tx)`) in the same transaction.
+   *
+   * Runs on the caller's transaction. A review already hidden, or gone, is
+   * left alone and reported as `{ hidden: false, revieweeId: null }`.
+   */
+  async hide(
+    reviewId: string,
+    adminUserId: string,
+    reason: string,
+    tx: DbTransaction,
+  ): Promise<{ hidden: boolean; revieweeId: string | null }> {
+    try {
+      const [row] = await tx
+        .update(blindReviews)
+        .set({
+          hiddenAt: sql`now()`,
+          hiddenBy: adminUserId,
+          hiddenReason: reason.trim(),
+        })
+        .where(
+          and(eq(blindReviews.id, reviewId), isNull(blindReviews.hiddenAt)),
+        )
+        .returning({ revieweeId: blindReviews.revieweeId });
+      return row
+        ? { hidden: true, revieweeId: row.revieweeId }
+        : { hidden: false, revieweeId: null };
+    } catch (error) {
+      this.handleError(error, "BlindReviewDAL.hide");
     }
   }
 }

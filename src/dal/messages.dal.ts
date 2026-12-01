@@ -24,9 +24,11 @@ import {
   CannotMessageSelfError,
   ConversationArchivedError,
   ForbiddenError,
+  MessagingUnavailableError,
   NotFoundError,
   ValidationError,
 } from "./errors";
+import { isUnreachablePair, UserBlockDAL } from "./user-block.dal";
 import { sanitizeMessageContent } from "@/lib/utils/sanitize";
 
 // Types
@@ -271,6 +273,31 @@ export function conversationSearchPredicate(
 }
 
 export class MessagesDAL extends BaseDAL {
+  private readonly userBlocks = new UserBlockDAL();
+
+  /**
+   * Refuses a new message between two people with a block either way, or to
+   * a suspended recipient, with `MessagingUnavailableError` (HOA-127, Req 7.3,
+   * 5.2), and an unknown recipient with `NotFoundError`. Messaging yourself
+   * is left to `findOrCreateConversation`'s own guard.
+   *
+   * The rule is `SafetyService.assertCanMessage`'s, applied here, beside the
+   * self-message and participant guards, because this DAL is the one place
+   * every send path passes through, and the in-conversation path only learns
+   * the recipient from `requireParticipant` (Req 7.9: enforced in the data
+   * layer). A DAL-to-DAL read; no session, no service.
+   */
+  private async assertCanMessage(
+    senderId: string,
+    recipientId: string,
+  ): Promise<void> {
+    if (senderId === recipientId) return;
+
+    const state = await this.userBlocks.getPairState(senderId, recipientId);
+    if (!state) throw new NotFoundError("User", recipientId);
+    if (isUnreachablePair(state)) throw new MessagingUnavailableError();
+  }
+
   async findOrCreateConversation(
     user1Id: string,
     user2Id: string,
@@ -416,6 +443,8 @@ export class MessagesDAL extends BaseDAL {
         // Sanitize and validate message content
         const sanitizedContent = sanitizeMessageContent(content);
 
+        await this.assertCanMessage(senderId, recipientId);
+
         const conversation = await this.findOrCreateConversation(
           senderId,
           recipientId,
@@ -451,6 +480,9 @@ export class MessagesDAL extends BaseDAL {
       (async () => {
         // Sanitize and validate message content
         const sanitizedContent = sanitizeMessageContent(content);
+
+        // Before a conversation is found or created (Req 7.3).
+        await this.assertCanMessage(senderId, recipientId);
 
         const conversation = await this.findOrCreateConversation(
           senderId,
@@ -673,10 +705,17 @@ export class MessagesDAL extends BaseDAL {
           );
         }
 
-        const cursor = await this.resolveThreadCursor(
-          conversationId,
-          options.before,
-        );
+        // The reply state (HOA-127, Req 7.4) is read alongside; a block never
+        // stops the thread itself from loading.
+        const [cursor, pairState] = await Promise.all([
+          this.resolveThreadCursor(conversationId, options.before),
+          this.userBlocks.getPairState(
+            userId,
+            conversation.user1Id === userId
+              ? conversation.user2Id
+              : conversation.user1Id,
+          ),
+        ]);
 
         // One extra row is the cheapest possible `hasMore`: if it comes back,
         // there is at least one older message than the window we return.
@@ -774,6 +813,10 @@ export class MessagesDAL extends BaseDAL {
               ? conversation.user1Archived
               : conversation.user2Archived,
           hasMore,
+          // Never says who blocked whom: `blockedByViewer` reports only the
+          // viewer's own block (Req 7.4).
+          canReply: pairState !== null && !isUnreachablePair(pairState),
+          blockedByViewer: pairState?.blockedByViewer ?? false,
         };
       })(),
     );
@@ -882,6 +925,15 @@ export class MessagesDAL extends BaseDAL {
           senderId,
         );
 
+        const recipientId =
+          conversation.user1Id === senderId
+            ? conversation.user2Id
+            : conversation.user1Id;
+
+        // Before the archive check: the app puts the block banner ahead of
+        // the archived notice, since unarchiving would not help (Req 7.3).
+        await this.assertCanMessage(senderId, recipientId);
+
         // Check if sender has archived this conversation
         const senderHasArchived =
           (conversation.user1Id === senderId && conversation.user1Archived) ||
@@ -911,11 +963,6 @@ export class MessagesDAL extends BaseDAL {
             user2DeletedAt: null,
           })
           .where(eq(conversations.id, conversationId));
-
-        const recipientId =
-          conversation.user1Id === senderId
-            ? conversation.user2Id
-            : conversation.user1Id;
 
         return { message, recipientId };
       })(),

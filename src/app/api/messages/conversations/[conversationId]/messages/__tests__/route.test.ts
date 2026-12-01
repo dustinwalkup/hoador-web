@@ -74,6 +74,15 @@ describe("POST /api/messages/conversations/[conversationId]/messages", () => {
     await expect(res.json()).resolves.toMatchObject({ success: true });
   });
 
+  // HOA-127 Req 9.5: messages are deliberately not run through the text filter.
+  it("accepts the blocked-term sentinel (messages are not filtered)", async () => {
+    const { POST } = await import("../route");
+    const res = await POST(req("hoadorblockedtermtest"), params());
+
+    expect(res.status).toBe(200);
+    expect(mockSendMessageInConversation).toHaveBeenCalled();
+  });
+
   // P-E11-1: this was a 500 with a prose body, which also reached Sentry as an
   // unexpected server error every time someone typed into an archived thread.
   it("returns 409 with CONVERSATION_ARCHIVED for an archived thread", async () => {

@@ -37,6 +37,13 @@ export const blindReviews = pgTable(
     reviewWindowEndAt: timestamp("review_window_end_at", {
       withTimezone: true,
     }).notNull(),
+    // Set when an admin removes the review after a report (HOA-127, Req 4.4).
+    // A hidden review stays in the table but leaves every surface and aggregate.
+    hiddenAt: timestamp("hidden_at", { withTimezone: true }),
+    hiddenBy: text("hidden_by").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    hiddenReason: text("hidden_reason"),
   },
   (table) => [
     // Check constraint: exactly one booking FK is non-null

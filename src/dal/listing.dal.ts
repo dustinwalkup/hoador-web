@@ -28,11 +28,14 @@ import {
 import { schema } from "@/db/schemas";
 import { NotFoundError, ValidationError } from "./errors";
 import { ownerVisibleToViewerHome } from "./visibility-sql";
+import { notBlockedWith, ownerNotSuspended } from "./safety-sql";
 import { sanitizeTextWithMaxLength } from "@/lib/utils/sanitize";
+import { appendReviewScalar } from "@/lib/utils/append-review-scalar";
 import {
   bucketDistanceMiles,
   PRIVACY_GRID_DEGREES,
 } from "@/lib/utils/geo-privacy";
+import type { DbTransaction } from "./transaction";
 
 const {
   listings,
@@ -47,21 +50,6 @@ const {
   reviewEvents,
   communityVisibility,
 } = schema;
-
-function appendReviewScalar(
-  existing: string | null | undefined,
-  next: string,
-  label: string,
-): string {
-  const trimmed = next.trim();
-  if (!trimmed) return existing ?? "";
-
-  const timestamp = new Date().toISOString();
-  const nextChunk = `${label} (${timestamp}): ${trimmed}`;
-
-  if (!existing || existing.trim().length === 0) return nextChunk;
-  return `${existing}\n\n---\n${nextChunk}`;
-}
 
 type ListingDb = typeof listings.$inferSelect;
 type OwnerDb = {
@@ -841,6 +829,14 @@ export class ListingDAL extends BaseDAL {
       if (!isAdmin) {
         // All non-admin users (including listing owners) only see approved listings in search
         whereConditions.push(eq(listings.approvalStatus, "approved"));
+        // Content safety (HOA-127): no listings from someone the viewer has a
+        // block with, either way (Req 7.1), or from a suspended owner
+        // (Req 5.1). `user` is the owner, joined in both the count and the page
+        // query, so the total matches the page. The admin view skips both.
+        whereConditions.push(
+          notBlockedWith(listings.ownerId, userId),
+          ownerNotSuspended(user.status),
+        );
       }
       // Admins can see all listings, so no approval status filter needed
 
@@ -2217,6 +2213,66 @@ export class ListingDAL extends BaseDAL {
       this.handleError(error, "updateApprovalStatus");
       // handleError always throws, but TypeScript needs an explicit return
       return { updated: false };
+    }
+  }
+
+  /**
+   * Admin removal after a content report (HOA-127, Req 4.1): a live
+   * (`approved`) or queued (`pending_review`) listing becomes `rejected`, with
+   * the same reason append, reviewer stamp and `review_events` row as a
+   * review-queue rejection. `updateApprovalStatus` can't be reused: it refuses
+   * a listing that is already approved (design F3).
+   *
+   * Runs on the caller's transaction. Content already rejected, or gone, is
+   * left alone and reported as `{ removed: false }`. An owner edit afterwards
+   * resubmits it for review through `updateListing`, as after any rejection.
+   */
+  async adminRemoveListing(
+    listingId: string,
+    adminUserId: string,
+    reason: string,
+    tx: DbTransaction,
+  ): Promise<{ removed: boolean }> {
+    try {
+      // The status guard lives here: the row lock holds it until commit, so
+      // the update below can go by id alone.
+      const [listing] = await tx
+        .select({ rejectionReason: listings.rejectionReason })
+        .from(listings)
+        .where(
+          and(
+            eq(listings.id, listingId),
+            inArray(listings.approvalStatus, ["approved", "pending_review"]),
+          ),
+        )
+        .for("update");
+      if (!listing) return { removed: false };
+
+      await tx
+        .update(listings)
+        .set({
+          approvalStatus: "rejected",
+          rejectionReason: appendReviewScalar(
+            listing.rejectionReason,
+            reason,
+            "Rejection reason",
+          ),
+          reviewedBy: adminUserId,
+          reviewedAt: new Date(),
+        })
+        .where(eq(listings.id, listingId));
+
+      await tx.insert(reviewEvents).values({
+        entityKind: "tool_listing",
+        entityId: listingId,
+        eventType: "rejected",
+        actorUserId: adminUserId,
+        note: reason.trim(),
+      });
+
+      return { removed: true };
+    } catch (error) {
+      this.handleError(error, "adminRemoveListing");
     }
   }
 

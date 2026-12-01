@@ -8,8 +8,12 @@ const mockGetUserById = vi.fn();
 const mockGetAggregate = vi.fn();
 const mockFindReleasedByReviewee = vi.fn();
 const mockGetPrimaryMembershipForUser = vi.fn();
+const mockGetPairState = vi.fn();
 
 vi.mock("@/dal", () => ({
+  userBlockDAL: {
+    getPairState: (...args: unknown[]) => mockGetPairState(...args),
+  },
   communityDAL: {
     getVisibleCommunityIds: (...args: unknown[]) =>
       mockGetVisibleCommunityIds(...args),
@@ -46,10 +50,12 @@ vi.mock("@walkup/walkup-utils", () => ({
 }));
 
 vi.mock("@/lib/api/route-helpers", () => ({
+  // Like the real one for a `DALError`: its status, its message.
   handleApiError: (err: unknown) => {
     const msg = err instanceof Error ? err.message : "Internal error";
+    const status = (err as { statusCode?: number })?.statusCode ?? 500;
     return new Response(JSON.stringify({ error: msg }), {
-      status: 500,
+      status,
       headers: { "Content-Type": "application/json" },
     });
   },
@@ -65,6 +71,13 @@ const reqFor = (userId = "provider-1") =>
 const paramsFor = (userId = "provider-1") => ({
   params: Promise.resolve({ userId }),
 });
+
+/** `userBlockDAL.getPairState` for the person: no block, not suspended. */
+const REACHABLE = {
+  otherStatus: "active",
+  blockedByViewer: false,
+  blockedByOther: false,
+};
 
 const profileUser = {
   id: "provider-1",
@@ -94,6 +107,7 @@ describe("GET /api/services/providers/[userId]", () => {
     mockGetAggregate.mockResolvedValue({ averageRating: 0, totalReviews: 0 });
     mockFindReleasedByReviewee.mockResolvedValue({ data: [] });
     mockGetPrimaryMembershipForUser.mockResolvedValue(null);
+    mockGetPairState.mockResolvedValue(REACHABLE);
     mockAreMutuallyVisible.mockResolvedValue(true);
     mockFindByProvider.mockResolvedValue([
       listingIn("l-shared", "comm-shared"),
@@ -150,6 +164,42 @@ describe("GET /api/services/providers/[userId]", () => {
 
     const res = await GET(reqFor(), paramsFor());
     expect(res.status).toBe(404);
+  });
+
+  // HOA-127 Req 7.2 and 5.1, D-CS-11: a block either way, or a suspended
+  // person, gets the body a missing person gets: 404, never the visibility
+  // gate's 403, so it is checked first and nothing else is read. Proven
+  // against real Postgres in `detail-endpoints.integration.test.ts`.
+  it.each([
+    ["the viewer blocked the person", { blockedByViewer: true }],
+    ["the person blocked the viewer", { blockedByOther: true }],
+    [
+      "both blocked each other",
+      { blockedByViewer: true, blockedByOther: true },
+    ],
+    ["the person is suspended", { otherStatus: "suspended" }],
+  ])("returns 404 like a missing person when %s", async (_label, state) => {
+    // The visibility gate would refuse too: the 404 must win.
+    mockAreMutuallyVisible.mockResolvedValue(false);
+    mockGetPairState.mockResolvedValue({ ...REACHABLE, ...state });
+
+    const res = await GET(reqFor(), paramsFor());
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "User not found" });
+    expect(mockGetPairState).toHaveBeenCalledWith("viewer-1", "provider-1");
+    expect(mockGetVisibleCommunityIds).not.toHaveBeenCalled();
+    expect(mockGetUserById).not.toHaveBeenCalled();
+    expect(mockFindReleasedByReviewee).not.toHaveBeenCalled();
+  });
+
+  it("returns the same 404 for a person who does not exist at all", async () => {
+    mockGetPairState.mockResolvedValue(null);
+
+    const res = await GET(reqFor(), paramsFor());
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "User not found" });
   });
 
   it("returns the profile with active listings scoped to the shared visible communities", async () => {
@@ -265,5 +315,6 @@ describe("GET /api/services/providers/[userId]", () => {
       "l-private",
     ]);
     expect(mockGetVisibleCommunityIds).not.toHaveBeenCalled();
+    expect(mockGetPairState).not.toHaveBeenCalled();
   });
 });

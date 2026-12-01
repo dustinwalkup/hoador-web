@@ -63,4 +63,6 @@ export const NOTIFICATION_TYPE_TO_CATEGORY: Record<
   // Neighborhood needs
   neighborhood_need_created: "neighborhood_needs",
   neighborhood_need_listing_created: "neighborhood_needs",
+  // Content safety: same category as listing_rejected so moderation notices share one switch
+  content_removed: "bookings",
 };

@@ -8,12 +8,9 @@ import {
 } from "@/lib/api/route-helpers";
 import { userDAL, disputeDAL, auditLogDAL, communityDAL } from "@/dal";
 import { isSuperAdmin } from "@/features/auth/utils/guards";
+import { AdminUserService } from "@/features/admin/services/admin-user-service";
 import { userStatusEnum, userTypeEnum } from "@/db/schemas/_enums";
-import type {
-  UserStatus,
-  UserType,
-  AdminUserPrimaryMembership,
-} from "@/dal/types";
+import type { UserType, AdminUserPrimaryMembership } from "@/dal/types";
 
 type RouteContext = { params: Promise<{ userId: string }> };
 
@@ -145,37 +142,33 @@ async function patchHandler(request: NextRequest, context: RouteContext) {
       }
     }
 
-    const updates: { status?: UserStatus; userType?: UserType } = {};
-    if (status !== undefined) updates.status = status;
-    if (userType !== undefined) updates.userType = userType;
+    const actor = {
+      id: adminUserId,
+      isSuperAdmin: await isSuperAdmin(),
+    };
 
-    const updated = await userDAL.adminUpdateUser(userId, updates);
-
-    if (userType !== undefined && existing.userType !== userType) {
-      await auditLogDAL.create({
-        entityType: "user",
-        entityId: userId,
-        action: "admin.role_change",
-        userId: adminUserId,
-        metadata: {
-          targetUserId: userId,
-          previousRole: existing.userType,
-          newRole: userType,
-        },
+    let updated;
+    if (status !== undefined) {
+      // Superadmin rule, update, session/push side effects and audit row.
+      updated = await AdminUserService.setStatus(actor, userId, status, {
+        existing,
       });
     }
-    if (status !== undefined && existing.status !== status) {
-      await auditLogDAL.create({
-        entityType: "user",
-        entityId: userId,
-        action: "admin.account_status_change",
-        userId: adminUserId,
-        metadata: {
-          targetUserId: userId,
-          previousStatus: existing.status,
-          newStatus: status,
-        },
-      });
+    if (userType !== undefined) {
+      updated = await userDAL.adminUpdateUser(userId, { userType });
+      if (existing.userType !== userType) {
+        await auditLogDAL.create({
+          entityType: "user",
+          entityId: userId,
+          action: "admin.role_change",
+          userId: adminUserId,
+          metadata: {
+            targetUserId: userId,
+            previousRole: existing.userType,
+            newRole: userType,
+          },
+        });
+      }
     }
     return NextResponse.json(updated);
   } catch (error) {

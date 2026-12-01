@@ -63,6 +63,11 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
     },
     {
+      name: "content-safety",
+      testMatch: /e2e\/content-safety\/.*\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"] },
+    },
+    {
       name: "listings-ai",
       testMatch: /e2e\/listings-ai\/.*\.spec\.ts/,
       use: { ...devices["Desktop Chrome"] },
