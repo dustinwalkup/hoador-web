@@ -1,6 +1,6 @@
 # Content Safety: Reporting and Blocking - Implementation Tasks
 
-> **Status:** Approved 2026-11-30. Wave 1 committed (web `1bd11c1a`, mobile `2d6fe8b`). Wave 2 code-complete 2026-12-01, uncommitted: 3, 4, 5.5, 5.6. Left: 5.7, 5.8, 5.9 (wave 3), then 11.4 after the web side is on staging.
+> **Status:** Approved 2026-11-30. Web sections 1-7 and mobile 8-11.3 code-complete. Committed: wave 1 (web `1bd11c1a`, mobile `2d6fe8b`), wave 2 (web `7cdf5f51`). Wave 3 (5.7-5.9) done 2026-12-01, uncommitted. Left: deploy 0078 and web to staging, mobile integration pass, then 11.4.
 > **Inputs:** `1-requirements.md` (approved 2026-11-30, amended at design approval), `2-design.md` (approved 2026-11-30), `4-test-plan.md` (draft; it names the test for every acceptance criterion).
 > **Linear:** HOA-127. Blocks HOA-110 and HOA-111.
 
@@ -125,7 +125,7 @@
     - Tests: the email goes out for a new report but not for a duplicate from the same reporter; a second reporter on the same target triggers another email (Req 2.4); **the HTML and text contain neither the note nor any snapshot text**; an email failure still returns 201.
     - _Requirements: 2.1, 2.2, 2.3, 2.4; NFR 3_
 
-- [ ] 5. Admin resolution and the reports queue
+- [x] 5. Admin resolution and the reports queue
   - [x] 5.1 Extract shared admin helpers (S)
     - Move the owner notification out of `src/app/api/admin/listings/[listingId]/reject/route.ts:125-153` into `sendListingRejectedNotification` (in `src/features/listings/notifications/`). The route calls it; its existing tests still pass unchanged.
     - Extract `AdminUserService.setStatus(actor, targetId, status)` from `PATCH /api/admin/users/[userId]` (the superadmin rule at `route.ts:122-146`, `adminUpdateUser`, the `admin.account_status_change` audit row). The PATCH route and the bulk-actions route both call it; their existing tests still pass.
@@ -155,16 +155,16 @@
     - `GET /api/admin/reports`, `GET /api/admin/reports/[reportId]` (the current-state reader uses no viewer filters, D-CS-13), `POST /api/admin/reports/[reportId]/resolve`. Add `openReports` to `GET /api/admin/badges`.
     - Route tests: a non-admin gets 403; list ordering, filters and the summary; detail includes the other reports on the target, the snapshot, the current state, and the counts for the reporter and the reported user; resolve error codes.
     - _Requirements: 3.1, 3.2, 3.4, 3.5, 3.8; NFR 3_
-  - [ ] 5.7 Reports queue page, sidebar and dashboard widget (M)
+  - [x] 5.7 Reports queue page, sidebar and dashboard widget (M)
     - `src/app/admin/dashboard/reports/page.tsx` (Open and Resolved tabs) and `src/features/admin/components/content-reports/reports-queue.tsx` (target, reason, age, open count on the target, an Overdue badge after 24 hours, a filter by target type).
     - A "Reports" sidebar item with the `openReports` badge (`admin-sidebar.tsx`). `ReportsSummaryWidget` on `src/app/admin/dashboard/page.tsx`, highlighted when the oldest open report is over 24 hours.
     - Hooks `useAdminReports`. Component tests for the overdue badge, the tabs and the empty state.
     - _Requirements: 3.1, 3.2, 3.3, 3.8_
-  - [ ] 5.8 Report detail page and resolve dialog (M)
+  - [x] 5.8 Report detail page and resolve dialog (M)
     - `src/app/admin/dashboard/reports/[reportId]/page.tsx`, `report-detail.tsx` (the snapshot, the current state, the reporter and reported-user panels, the other reports), and `resolve-report-dialog.tsx` (outcome radio, removal reason shown only for removal outcomes, internal note), modeled on `listing-review-decision-dialog.tsx`.
     - Hooks `useAdminReport` and `useResolveReport` (invalidating `["admin","reports"]` and `["admin","badges"]`). Component tests: no removal options for a conversation; the removal reason is required; a 409 refetches; a note containing markup shows as text.
     - _Requirements: 3.4, 3.5, 3.6_
-  - [ ] 5.9 Playwright flow from report to resolution (S)
+  - [x] 5.9 Playwright flow from report to resolution (S)
     - `e2e/content-safety/reports.spec.ts`, using the existing `e2e/` helpers and the e2e-only seed routes. The steps are in `4-test-plan.md` § 8: report through the API, resolve in the admin UI, the owner sees the reason, and a blocked viewer gets not-found on the **website's** listing page.
     - Add any seed route it needs under `src/app/api/test/*`, keeping the existing `E2E_TEST` guard.
     - _Requirements: 3.1, 3.5, 4.1, 7.9_

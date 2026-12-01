@@ -25,6 +25,7 @@ const moduleSpecs = [
     path: "../set-stripe-connect-state/route",
   },
   { name: "delete-need", path: "../delete-need/route" },
+  { name: "create-listing", path: "../create-listing/route" },
 ];
 
 type HandlerFn = (

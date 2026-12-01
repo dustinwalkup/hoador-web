@@ -1,9 +1,9 @@
 import type { ContentReportRow } from "@/db/schemas/safety.schema";
-import type {
-  ContentReportReason,
-  ContentReportTargetType,
-} from "@/dal/content-report.dal";
 import { sendEmail } from "@/features/notifications/utils/send-email";
+import {
+  REPORT_REASON_LABEL,
+  REPORT_TARGET_LABEL,
+} from "@/features/safety/lib/report-labels";
 import { captureNonCriticalError } from "@/lib/api/route-helpers";
 import { escapeHtml } from "@/lib/utils/escape-html";
 import { MARKET_TIME_ZONE } from "@/lib/wall-clock-zone";
@@ -21,25 +21,6 @@ import { MARKET_TIME_ZONE } from "@/lib/wall-clock-zone";
  */
 
 const DEFAULT_RECIPIENT = "support@hoador.com";
-
-const TARGET_LABEL: Record<ContentReportTargetType, string> = {
-  listing: "Listing",
-  service_listing: "Service listing",
-  need: "Need",
-  review: "Review",
-  profile: "Profile",
-  conversation: "Conversation",
-};
-
-/** The report sheet's reasons (requirements Decision 6). */
-const REASON_LABEL: Record<ContentReportReason, string> = {
-  spam_scam: "Spam or scam",
-  harassment_hate: "Harassment or hate",
-  sexual_inappropriate: "Sexual or inappropriate",
-  dangerous_illegal: "Dangerous or illegal",
-  fake_misleading: "Fake or misleading",
-  other: "Something else",
-};
 
 /** Market time (Central), where the queue is worked. */
 const REPORTED_AT = new Intl.DateTimeFormat("en-US", {
@@ -68,8 +49,8 @@ function recipient(): string {
 export async function sendReportCreatedEmail(
   report: Pick<ContentReportRow, "id" | "targetType" | "reason" | "createdAt">,
 ): Promise<void> {
-  const target = TARGET_LABEL[report.targetType];
-  const reason = REASON_LABEL[report.reason];
+  const target = REPORT_TARGET_LABEL[report.targetType];
+  const reason = REPORT_REASON_LABEL[report.reason];
   const reportedAt = REPORTED_AT.format(new Date(report.createdAt));
   const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "";
   const link = `${appUrl}/admin/dashboard/reports/${encodeURIComponent(report.id)}`;
