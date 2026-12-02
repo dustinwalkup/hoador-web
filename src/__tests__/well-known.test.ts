@@ -24,9 +24,9 @@ type AssetLinkStatement = {
 };
 
 const SHA256 = /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/;
-// Production (com.hoador.app) joins once it has a signing key: the EAS one,
-// plus Google Play's app-signing key for store installs (P-E15-4).
-const PACKAGES = ["com.hoador.app.staging"];
+// Production uses Google Play's app-signing key: Play re-signs every store
+// install with it (P-E15-4, added 2026-12-01).
+const PACKAGES = ["com.hoador.app", "com.hoador.app.staging"];
 
 describe("public/.well-known/assetlinks.json", () => {
   const statements = read("assetlinks.json") as AssetLinkStatement[];
